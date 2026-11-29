@@ -242,9 +242,12 @@ fn until_case<K: Gen + Clone + Natural + brainsort::Key + std::fmt::Debug>(name:
 #[test]
 fn every_allocation_point_of_the_sorts_that_can_be_stopped() {
     until_case::<i32>("i32", "random", 5000);
+    until_case::<String>("String", "random", 3000);
+    if cfg!(miri) {
+        return; // the Miri job of the stop tests covers these routes
+    }
     until_case::<i32>("i32", "nearly_sorted", 20000);
     until_case::<i32>("i32", "runs", 5000);
     until_case::<f64>("f64", "few_unique", 5000);
-    until_case::<String>("String", "random", 3000);
     until_case::<(i32, String)>("(i32, String)", "random", 2000);
 }

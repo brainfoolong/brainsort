@@ -154,14 +154,34 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      # The stop budget is 64 units instead of 4096 here, so that the small
-      # inputs Miri can afford are stopped inside their passes too.
+      - name: Miri
+        env:
+          RUSTFLAGS: --cfg brainsort_no_simd
+          MIRIFLAGS: -Zmiri-strict-provenance
+          BRAINSORT_TEST_QUICK: 1
+        run: cargo miri test -p brainsort --all-features --lib --test fuzz_smoke --test alloc_failure --test panic_safety
+
+  miri-stop:
+    name: Miri (the sorts that can be stopped)
+    runs-on: ubuntu-24.04
+    # About ten minutes on a workstation; its own job, next to the one above.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      # A stop budget of 64 units instead of 4096, so that the small inputs
+      # Miri can afford are stopped inside their passes too.
       - name: Miri
         env:
           RUSTFLAGS: --cfg brainsort_no_simd --cfg brainsort_small_stop_block
           MIRIFLAGS: -Zmiri-strict-provenance
           BRAINSORT_TEST_QUICK: 1
-        run: cargo miri test -p brainsort --all-features --lib --test fuzz_smoke --test alloc_failure --test panic_safety --test stop --test budget
+        run: cargo miri test -p brainsort --all-features --test stop --test budget
 
   sanitizer:
     name: AddressSanitizer (vector build)

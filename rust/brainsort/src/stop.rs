@@ -323,14 +323,15 @@ mod tests {
     fn backward_stretches() {
         let mut poller = Poller::new(|| false);
         let h = poller.handle();
-        let (mut i, mut n) = (9000usize, 0usize);
-        while i > 1000 {
-            let s = h.span_back(1000, i).unwrap();
+        let (lo, hi) = (STOP_BLOCK / 4, 2 * STOP_BLOCK);
+        let (mut i, mut n) = (hi, 0usize);
+        while i > lo {
+            let s = h.span_back(lo, i).unwrap();
             assert!(s < i && i - s <= STOP_BLOCK);
             i = s;
             n += 1;
         }
-        assert_eq!(n, 2);
+        assert_eq!((i, n), (lo, 2));
         assert_eq!(NoPoll.span_back(3, 50), Ok(3));
         assert_eq!(NoPoll.span(3, 50), Ok(50));
     }

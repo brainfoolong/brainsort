@@ -50,50 +50,24 @@ impl<V: Arr> DispBuf<V> {
     }
     /// Doubles the capacity; Ok(false) (nothing changed) if the memory is
     /// not there. The copy is a pass over the entries: a stop between its
-    /// stretches frees the new arrays and leaves the old ones as they were.
+    /// stretches (or a panic of the check) drops the new arrays and leaves
+    /// the old ones as they were.
     pub fn grow(&mut self, stop: V::P) -> Result<bool, Halt> {
-        let ncap = self.cap * 2;
-        let Ok(ne) = V::alloc_array::<V::T>(ncap) else { return Ok(false) };
-        let Ok(np) = V::alloc_array::<u32>(ncap) else {
-            // SAFETY: just allocated with ncap.
-            unsafe { V::free_array(ne, ncap) };
-            return Ok(false);
-        };
-        let Ok(nr) = V::alloc_array::<u32>(ncap) else {
-            // SAFETY: just allocated with ncap.
-            unsafe {
-                V::free_array(ne, ncap);
-                V::free_array(np, ncap);
-            }
+        let Ok(mut grown) = DispBuf::<V>::new(self.cap * 2) else {
             return Ok(false);
         };
         let mut i = 0;
         while i < self.cap {
-            let end = match stop.span(i, self.cap) {
-                Ok(end) => end,
-                Err(e) => {
-                    // SAFETY: just allocated with ncap; nothing refers to them.
-                    unsafe {
-                        V::free_array(ne, ncap);
-                        V::free_array(np, ncap);
-                        V::free_array(nr, ncap);
-                    }
-                    return Err(e);
-                }
-            };
-            // SAFETY: the old arrays hold cap entries, the new ones ncap >= cap.
+            let end = stop.span(i, self.cap)?;
+            // SAFETY: the old arrays hold cap entries, the new ones 2 cap.
             unsafe {
-                core::ptr::copy_nonoverlapping(self.elem.as_ptr().add(i), ne.as_ptr().add(i), end - i);
-                core::ptr::copy_nonoverlapping(self.pos.as_ptr().add(i), np.as_ptr().add(i), end - i);
-                core::ptr::copy_nonoverlapping(self.rank.as_ptr().add(i), nr.as_ptr().add(i), end - i);
+                core::ptr::copy_nonoverlapping(self.elem.as_ptr().add(i), grown.elem.as_ptr().add(i), end - i);
+                core::ptr::copy_nonoverlapping(self.pos.as_ptr().add(i), grown.pos.as_ptr().add(i), end - i);
+                core::ptr::copy_nonoverlapping(self.rank.as_ptr().add(i), grown.rank.as_ptr().add(i), end - i);
             }
             i = end;
         }
-        self.release();
-        self.elem = ne;
-        self.pos = np;
-        self.rank = nr;
-        self.cap = ncap;
+        core::mem::swap(self, &mut grown); // the old arrays are freed with `grown`
         Ok(true)
     }
     /// Displaced element `i`.
@@ -175,6 +149,39 @@ impl<V: Arr> Drop for DispBuf<V> {
 /// `disp` the nd displaced ones with their positions, a[scanned,n) is
 /// untouched. Puts every element of [0,scanned) back where it came from.
 pub fn restore_displaced<V: Arr>(a: V, disp: &mut DispBuf<V>, nd: usize, nk: usize, scanned: usize) {
+    let _ = restore_from(a, disp, nd, nk, scanned, false); // cannot stop
+}
+
+/// `restore_displaced`, asking the view's stop when `stoppable` (the route
+/// gave up, which is not a stop): the sort of the displaced elements by
+/// position is the merge sort that asks the budget, and the backward walk
+/// ticks a meter. On a stop, or a panic of the check, the gap the walk has
+/// not filled, a[k, p), holds as many slots as displaced elements are left,
+/// and a guard puts them into it: a permutation, as the merge phase's guard
+/// leaves one.
+fn restore_from<V: Arr>(a: V, disp: &mut DispBuf<V>, nd: usize, nk: usize, scanned: usize, stoppable: bool) -> Result<(), Halt> {
+    /// The gap a[k, k + t) and the displaced elements idx[0, t) that fill
+    /// it when the walk stops or the check panics.
+    struct Gap<'d, V: Arr> {
+        a: V,
+        disp: &'d DispBuf<V>,
+        idx: *const u32,
+        k: usize,
+        t: usize,
+        armed: bool,
+    }
+    impl<V: Arr> Drop for Gap<'_, V> {
+        fn drop(&mut self) {
+            if self.armed {
+                for u in 0..self.t {
+                    // SAFETY: idx has at least t entries, each below nd.
+                    self.a.set(self.k + u, self.disp.elem(unsafe { *self.idx.add(u) } as usize));
+                }
+            }
+        }
+    }
+    let checked = stoppable && V::P::ACTIVE;
+    let stop = a.stop();
     let idx = disp.ranks(); // ranks are not needed any more: reuse as an index array
     // SAFETY: the rank array has at least nd entries.
     let idx = unsafe { core::slice::from_raw_parts_mut(idx, nd) };
@@ -182,11 +189,25 @@ pub fn restore_displaced<V: Arr>(a: V, disp: &mut DispBuf<V>, nd: usize, nk: usi
         *x = t as u32;
     }
     let pos = disp.positions();
-    // SAFETY: positions has nd entries and x < nd.
-    idx.sort_unstable_by_key(|&x| unsafe { *pos.add(x as usize) });
+    let disp: &DispBuf<V> = disp;
+    // a[0,nk) kept, a[nk,scanned) the gap: a stop or a panic of the check
+    // from here on fills the gap with the displaced elements not put back.
+    let mut gap = Gap { a, disp, idx: idx.as_ptr(), k: nk, t: nd, armed: checked };
+    if checked {
+        // SAFETY (the comparator): positions has nd entries and x, y < nd.
+        crate::compsort::sort_until::<u32, V::A, _, V::P>(idx, &mut |x, y| unsafe { (*pos.add(*x as usize)).cmp(&*pos.add(*y as usize)) }, stop)?;
+    } else {
+        // SAFETY: positions has nd entries and x < nd.
+        idx.sort_unstable_by_key(|&x| unsafe { *pos.add(x as usize) });
+    }
     let (mut t, mut k) = (nd, nk);
     let mut p = scanned;
+    let mut meter = Meter::new(stop);
     while p > 0 {
+        if checked {
+            (gap.k, gap.t) = (k, t); // p - k == t
+            meter.tick()?;
+        }
         p -= 1;
         // SAFETY: idx[t-1] < nd.
         if t > 0 && unsafe { *pos.add(idx[t - 1] as usize) } as usize == p {
@@ -197,6 +218,8 @@ pub fn restore_displaced<V: Arr>(a: V, disp: &mut DispBuf<V>, nd: usize, nk: usi
             a.set(p, a.get(k)); // k-1 <= p: not yet overwritten
         }
     }
+    gap.armed = false;
+    Ok(())
 }
 
 /// The state of route 3, which doubles as the guard that puts every
@@ -283,9 +306,11 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, Halt> {
     let wr = |i: usize, v: V::T| {
         if counted { a.set(i, v) } else { unsafe { *p.add(i) = v } }
     };
+    // Giving up restores the scanned range in a walk that asks the stop
+    // (and leaves a permutation if it says stop).
     let give_up = |g: &mut Route3<V>| -> Result<bool, Halt> {
         g.phase = 2;
-        restore_displaced(g.a, &mut g.disp, g.nd, g.nk, g.scanned);
+        restore_from(g.a, &mut g.disp, g.nd, g.nk, g.scanned, true)?;
         Ok(false)
     };
     let stop = a.stop();
@@ -331,12 +356,13 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, Halt> {
         }
         let budget = limit.min((i >> 3) + 64);
         if g.nd + pops.max(1) > budget + 1 {
+            meter.settle(); // the restore asks the budget itself
             return give_up(&mut g);
         }
         while g.nd + pops.max(1) > g.disp.capacity() {
             meter.settle(); // the copy asks the budget itself
             if !g.disp.grow(stop)? {
-                return give_up(&mut g);
+                return give_up(&mut g); // settled before the growth
             }
         }
         if pops == 0 {
@@ -350,6 +376,7 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, Halt> {
             nk_max = g.nk;
         }
         if nk_max > RING && g.nk - pops < nk_max - RING {
+            meter.settle(); // the restore asks the budget itself
             return give_up(&mut g);
         }
         for j in 1..=pops {

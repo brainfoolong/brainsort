@@ -596,7 +596,7 @@ impl LevelTables {
 /// `s` holds n elements, `d` room for them at the bucket positions; `wc` is
 /// a 64-byte aligned buffer of B lines; `fill` and `cap` have B entries.
 /// A stop between stretches leaves the scatter half done (the caller drops
-/// the records); the store fence runs either way.
+/// the records); the store fence runs on every way out.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn wc_scatter<T: Elem, F: Fn(T) -> u64, P: Poll>(
@@ -615,6 +615,20 @@ unsafe fn wc_scatter<T: Elem, F: Fn(T) -> u64, P: Poll>(
 ) -> Result<(), Halt> {
     let l = WC_LINE / core::mem::size_of::<T>();
     let mut halted = Ok(());
+    /// The store fence after the streaming stores, on every way out (a
+    /// stop, or a panic of the check, included).
+    struct Fence;
+    impl Drop for Fence {
+        #[inline(always)]
+        fn drop(&mut self) {
+            #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
+            // SAFETY: SSE2 is part of x86-64.
+            unsafe {
+                core::arch::x86_64::_mm_sfence()
+            };
+        }
+    }
+    let _fence = Fence;
     // SAFETY: all indices are below the counts the caller guarantees.
     unsafe {
         for b in 0..b_count {
@@ -671,8 +685,6 @@ unsafe fn wc_scatter<T: Elem, F: Fn(T) -> u64, P: Poll>(
                 }
             }
         }
-        #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
-        core::arch::x86_64::_mm_sfence();
     }
     halted
 }
