@@ -4,7 +4,9 @@ The crate follows the version of the C++ library: one number, one
 algorithm. Notable changes per version; the format is
 [Keep a Changelog](https://keepachangelog.com/).
 
-## Unreleased
+## 0.5.1
+
+Sorts that can be stopped, for callers with a deadline.
 
 - Sorts that can be stopped: `sort_until`, `sort_by_key_until`,
   `sort_by_key_ref_until`, `sort_by_until` and `sort_by_inferred_until`

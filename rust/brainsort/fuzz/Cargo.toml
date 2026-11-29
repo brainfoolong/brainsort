@@ -12,7 +12,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-brainsort = { path = "..", version = "0.5.0" }
+brainsort = { path = "..", version = "0.5.1" }
 
 [[bin]]
 name = "sort"
