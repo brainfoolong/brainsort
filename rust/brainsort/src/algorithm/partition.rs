@@ -8,7 +8,7 @@
 //! and n/2 scratch instead of n.
 use super::Scratch;
 use super::radix_route::{Pivot, sort_split_parts};
-use crate::view::{AllocError, Arr, Elem, RadixKey, copy_forward};
+use crate::view::{Arr, Elem, Halt, Poll, RadixKey, copy_forward};
 #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
 use crate::view::{Hooks, SimdKind};
 
@@ -34,13 +34,17 @@ pub fn split2_scalar<V: Arr>(
     c0_ge: &mut usize,
     n_ge: &mut usize,
     known: &mut bool,
-) -> bool {
+) -> Result<bool, Halt> {
     type K<V> = <<V as Arr>::T as Elem>::Key;
     let k0 = V::key(a.get(0), chunk);
     let mut m = K::<V>::ZERO;
     let mut unknown = false;
     let (mut w, mut b, mut i, mut c1, mut c3) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut paid = 0usize; // the elements the stop budget has covered
     while i < n {
+        if V::P::ACTIVE && i >= paid {
+            paid = a.stop().span(i, n)?;
+        }
         let e = a.get(i);
         let k = V::key(e, chunk);
         m = m | (k ^ k0);
@@ -62,13 +66,13 @@ pub fn split2_scalar<V: Arr>(
     *xm = m.to_u64();
     *known = !unknown;
     if i < n {
-        copy_forward(buf, 0, a, w, b);
-        return false;
+        copy_forward(buf, 0, a, w, b)?;
+        return Ok(false);
     }
     *n_ge = b;
     *c0_lt = c1; // keys < t1 (all of them are < t2)
     *c0_ge = c3 - w; // keys in [t2, t3): (keys < t3) minus (keys < t2), and keys < t2 is w
-    true
+    Ok(true)
 }
 
 /// Second pass, scalar: stable partition of src[0,m) by key < t into
@@ -77,9 +81,13 @@ pub fn split2_scalar<V: Arr>(
 /// a class is full the rest is copied plainly, so no junk write lands on a
 /// finished element or outside the range.
 #[allow(clippy::too_many_arguments)]
-pub fn partition2_scalar<V: Arr>(src: V, m: usize, dst: V, o0: usize, o1: usize, end1: usize, chunk: i32, t: <V::T as Elem>::Key) {
+pub fn partition2_scalar<V: Arr>(src: V, m: usize, dst: V, o0: usize, o1: usize, end1: usize, chunk: i32, t: <V::T as Elem>::Key) -> Result<(), Halt> {
     let (mut i, mut c0, mut c1) = (0usize, o0, o1);
+    let mut paid = 0usize; // the elements the stop budget has covered
     while i < m && c0 < o1 && c1 < end1 {
+        if V::P::ACTIVE && i >= paid {
+            paid = src.stop().span(i, m)?;
+        }
         let e = src.get(i);
         let g = V::key(e, chunk) >= t;
         dst.set(c0, e);
@@ -89,6 +97,9 @@ pub fn partition2_scalar<V: Arr>(src: V, m: usize, dst: V, o0: usize, o1: usize,
         i += 1;
     }
     while i < m {
+        if V::P::ACTIVE && i >= paid {
+            paid = src.stop().span(i, m)?;
+        }
         let e = src.get(i);
         if V::key(e, chunk) < t {
             dst.set(c0, e);
@@ -99,6 +110,7 @@ pub fn partition2_scalar<V: Arr>(src: V, m: usize, dst: V, o0: usize, o1: usize,
         }
         i += 1;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -118,7 +130,7 @@ fn split2<V: Arr>(
     c0_ge: &mut usize,
     n_ge: &mut usize,
     known: &mut bool,
-) -> bool {
+) -> Result<bool, Halt> {
     #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
     {
         if !<V::H as Hooks>::COUNTED && matches!(<V::T as Elem>::SIMD, SimdKind::I32 | SimdKind::K64 | SimdKind::K32) && chunk == 0 && crate::cpu::have_avx2() {
@@ -130,13 +142,12 @@ fn split2<V: Arr>(
 }
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn partition2<V: Arr>(src: V, m: usize, dst: V, o0: usize, o1: usize, end1: usize, chunk: i32, t: <V::T as Elem>::Key) {
+fn partition2<V: Arr>(src: V, m: usize, dst: V, o0: usize, o1: usize, end1: usize, chunk: i32, t: <V::T as Elem>::Key) -> Result<(), Halt> {
     #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
     {
         if !<V::H as Hooks>::COUNTED && matches!(<V::T as Elem>::SIMD, SimdKind::I32 | SimdKind::K64 | SimdKind::K32) && chunk == 0 && crate::cpu::have_avx2() {
             // SAFETY: AVX2 was detected; the ranges are inside the views.
-            unsafe { crate::simd::x86::partition2_avx2::<V::T>(src.data() as *const V::T, m, dst.data(), o0, o1, end1, t) };
-            return;
+            return unsafe { crate::simd::x86::partition2_avx2::<V::T, V::P>(src.data() as *const V::T, m, dst.data(), o0, o1, end1, t, src.stop()) };
         }
     }
     partition2_scalar(src, m, dst, o0, o1, end1, chunk, t)
@@ -148,7 +159,7 @@ fn partition2<V: Arr>(src: V, m: usize, dst: V, o0: usize, o1: usize, end1: usiz
 /// partial partition and nothing else has changed, so the caller carries
 /// on. An unsampled key does not return false: the two sides are finished
 /// on the general radix path here.
-pub fn partition_sort_few<V: Arr>(a: V, scratch: &mut Scratch<V>, n: usize, chunk: i32, info: &Pivot, have_range: bool, digit_bits: u32) -> Result<bool, AllocError> {
+pub fn partition_sort_few<V: Arr>(a: V, scratch: &mut Scratch<V>, n: usize, chunk: i32, info: &Pivot, have_range: bool, digit_bits: u32) -> Result<bool, Halt> {
     type K<V> = <<V as Arr>::T as Elem>::Key;
     let d = info.n_distinct;
     let mut vk = [K::<V>::ZERO; 4];
@@ -174,7 +185,7 @@ pub fn partition_sort_few<V: Arr>(a: V, scratch: &mut Scratch<V>, n: usize, chun
     let mut xm = 0u64;
     let (mut c0_lt, mut c0_ge, mut n_ge) = (0usize, 0usize, 0usize);
     let mut known = false;
-    if !split2(a, buf, n, cap, chunk, &vk, t1, t2, t3, &mut xm, &mut c0_lt, &mut c0_ge, &mut n_ge, &mut known) {
+    if !split2(a, buf, n, cap, chunk, &vk, t1, t2, t3, &mut xm, &mut c0_lt, &mut c0_ge, &mut n_ge, &mut known)? {
         return Ok(false);
     }
     let n_lt = n - n_ge;
@@ -184,15 +195,15 @@ pub fn partition_sort_few<V: Arr>(a: V, scratch: &mut Scratch<V>, n: usize, chun
         return Ok(true);
     }
     if mid + 1 < d {
-        partition2(buf.sub(0, n_ge), n_ge, a, n_lt, n_lt + c0_ge, n, chunk, t3); // >= side: buffer -> final place
+        partition2(buf.sub(0, n_ge), n_ge, a, n_lt, n_lt + c0_ge, n, chunk, t3)?; // >= side: buffer -> final place
     } else {
-        copy_forward(buf, 0, a, n_lt, n_ge); // one key above: just move it
+        copy_forward(buf, 0, a, n_lt, n_ge)?; // one key above: just move it
     }
     if mid == 2 {
         // < side has two keys: through the buffer
         let tmp = scratch.ensure(a, n_lt)?;
-        partition2(a.sub(0, n_lt), n_lt, tmp, 0, c0_lt, n_lt, chunk, t1);
-        copy_forward(tmp, 0, a, 0, n_lt);
+        partition2(a.sub(0, n_lt), n_lt, tmp, 0, c0_lt, n_lt, chunk, t1)?;
+        copy_forward(tmp, 0, a, 0, n_lt)?;
     }
     Ok(true)
 }

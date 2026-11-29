@@ -7,6 +7,7 @@
 //! hooks are `NoHooks` and every `if H::COUNTED` block is compiled out; the
 //! benchmark harness supplies a counting hooks type, so the same code
 //! counts every read, write, compare and table access.
+pub use crate::stop::{Halt, NoPoll, Poll};
 use core::marker::PhantomData;
 use core::ops::{BitAnd, BitOr, BitXor, Not, Shl, Shr};
 use core::ptr::NonNull;
@@ -282,7 +283,8 @@ pub unsafe fn free_array<A: Alloc, U>(p: NonNull<U>, n: usize) {
 
 // ---- the array view ----------------------------------------------------------------------------
 
-/// The array the algorithm works on: elements, hooks and allocator.
+/// The array the algorithm works on: elements, hooks, allocator and the
+/// stop check.
 ///
 /// Views are small copyable handles over memory someone else owns; every
 /// access is bounds-checked in debug builds and reported to the hooks on a
@@ -294,6 +296,10 @@ pub trait Arr: Copy {
     type H: Hooks;
     /// The allocator.
     type A: Alloc;
+    /// The stop check; [`NoPoll`] for a sort that cannot be stopped.
+    type P: Poll;
+    /// The stop check of this view (shared by every view of one sort).
+    fn stop(self) -> Self::P;
     /// A view like this one over `n` elements at `p`.
     fn with_range(self, p: *mut Self::T, n: usize) -> Self;
     /// Number of elements.
@@ -342,35 +348,51 @@ pub trait Arr: Copy {
     }
 }
 
-/// The library's view: elements of type `T`, hooks `H`, allocator `A`.
-pub struct View<T, H, A> {
+/// The library's view: elements of type `T`, hooks `H`, allocator `A`,
+/// stop check `P`.
+pub struct View<T, H, A, P = NoPoll> {
     p: *mut T,
     n: usize,
+    stop: P,
     _m: PhantomData<fn() -> (H, A)>,
 }
-impl<T, H, A> Clone for View<T, H, A> {
+impl<T, H, A, P: Copy> Clone for View<T, H, A, P> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T, H, A> Copy for View<T, H, A> {}
-impl<T, H, A> View<T, H, A> {
-    /// A view over `n` elements at `p`.
+impl<T, H, A, P: Copy> Copy for View<T, H, A, P> {}
+impl<T, H, A> View<T, H, A, NoPoll> {
+    /// A view over `n` elements at `p`, for a sort that cannot be stopped.
     ///
     /// The memory must stay valid and unaliased for as long as the view is
-    /// used; the view itself is a plain handle.
+    /// used; the view itself is a plain handle. (The library's own sorts
+    /// build their views with `with_stop`; this is the harness's.)
     #[inline(always)]
+    #[allow(dead_code)]
     pub fn new(p: *mut T, n: usize) -> Self {
-        View { p, n, _m: PhantomData }
+        View { p, n, stop: NoPoll, _m: PhantomData }
     }
 }
-impl<T: Elem, H: Hooks, A: Alloc> Arr for View<T, H, A> {
+impl<T, H, A, P> View<T, H, A, P> {
+    /// A view over `n` elements at `p` whose passes ask `stop`.
+    #[inline(always)]
+    pub fn with_stop(p: *mut T, n: usize, stop: P) -> Self {
+        View { p, n, stop, _m: PhantomData }
+    }
+}
+impl<T: Elem, H: Hooks, A: Alloc, P: Poll> Arr for View<T, H, A, P> {
     type T = T;
     type H = H;
     type A = A;
+    type P = P;
+    #[inline(always)]
+    fn stop(self) -> P {
+        self.stop
+    }
     #[inline(always)]
     fn with_range(self, p: *mut T, n: usize) -> Self {
-        View::new(p, n)
+        View::with_stop(p, n, self.stop)
     }
     #[inline(always)]
     fn size(self) -> usize {
@@ -557,9 +579,15 @@ impl<H: Hooks> IdxView<H> {
 
 // ---- small shared helpers ------------------------------------------------------------------
 
-/// Insertion sort of `a[lo, hi)`.
+/// Insertion sort of `a[lo, hi)`: the base case of at most `INSERTION_MAX`
+/// elements, one indivisible step of the stop budget. It starts only when
+/// the budget has units left (asking first otherwise) and spends what it
+/// did, an element and a move per unit, when it is done.
 #[inline]
-pub fn insertion_sort<V: Arr>(a: V, lo: usize, hi: usize) {
+pub fn insertion_sort<V: Arr>(a: V, lo: usize, hi: usize) -> Result<(), Halt> {
+    let stop = a.stop();
+    stop.step(0)?;
+    let mut moves = 0usize;
     for i in lo + 1..hi {
         let v = a.get(i);
         let mut j = i;
@@ -570,26 +598,40 @@ pub fn insertion_sort<V: Arr>(a: V, lo: usize, hi: usize) {
             }
             a.set(j, p);
             j -= 1;
+            moves += 1;
         }
         a.set(j, v);
     }
+    stop.step(hi - lo + moves)
 }
 
-/// Forward copy: safe for overlapping ranges when dst <= src.
+/// Forward copy: safe for overlapping ranges when dst <= src. A pass: the
+/// stop is asked between stretches.
 #[inline]
-pub fn copy_forward<V: Arr>(src: V, s: usize, dst: V, d: usize, len: usize) {
-    for i in 0..len {
-        dst.set(d + i, src.get(s + i));
+pub fn copy_forward<V: Arr>(src: V, s: usize, dst: V, d: usize, len: usize) -> Result<(), Halt> {
+    let mut i = 0;
+    while i < len {
+        let end = src.stop().span(i, len)?;
+        for k in i..end {
+            dst.set(d + k, src.get(s + k));
+        }
+        i = end;
     }
+    Ok(())
 }
-/// Reverses `a[lo, hi)`.
+/// Reverses `a[lo, hi)`, a pair of elements per unit of the stop budget.
+/// Every swap keeps the range a permutation, so a stop may come anywhere.
 #[inline]
-pub fn reverse_range<V: Arr>(a: V, mut lo: usize, mut hi: usize) {
+pub fn reverse_range<V: Arr>(a: V, mut lo: usize, mut hi: usize) -> Result<(), Halt> {
     while lo + 1 < hi {
-        hi -= 1;
-        a.swap(lo, hi);
-        lo += 1;
+        let pairs = a.stop().span(0, (hi - lo) / 2)?;
+        for _ in 0..pairs {
+            hi -= 1;
+            a.swap(lo, hi);
+            lo += 1;
+        }
     }
+    Ok(())
 }
 /// floor(log2(n)); 0 for n < 2.
 #[inline]

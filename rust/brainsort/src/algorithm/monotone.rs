@@ -1,22 +1,21 @@
 //! Routes 1 and 2: sorted input, and non-increasing input reversed in
 //! place with equal keys kept in their original order.
 use super::scout::ScoutResult;
-use crate::view::{Arr, reverse_range};
+use crate::view::{Arr, Halt, Poll, reverse_range};
 
 /// Reverses `a[0, n)` in place.
 #[inline]
-pub fn reverse_all<V: Arr>(a: V, n: usize) {
+pub fn reverse_all<V: Arr>(a: V, n: usize) -> Result<(), Halt> {
     #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
     {
         use crate::view::Hooks;
         let sz = core::mem::size_of::<V::T>();
         if !<V::H as Hooks>::COUNTED && (sz == 4 || sz == 8 || sz == 16) && crate::cpu::have_avx2() {
             // SAFETY: AVX2 was detected; the view holds n elements of 4, 8 or 16 bytes.
-            unsafe { crate::simd::x86::reverse_avx2::<V::T>(a.data(), n) };
-            return;
+            return unsafe { crate::simd::x86::reverse_avx2::<V::T, V::P>(a.data(), n, a.stop()) };
         }
     }
-    reverse_range(a, 0, n);
+    reverse_range(a, 0, n)
 }
 
 /// Route 2: reverses a non-increasing range while keeping equal keys in
@@ -26,10 +25,10 @@ pub fn reverse_all<V: Arr>(a: V, n: usize) {
 /// of equal keys. Each group is reversed back after the whole range was
 /// reversed. Without the bounds (more than MAX_RUNS runs) the groups are
 /// found by a scan.
-pub fn stable_reverse<V: Arr>(a: V, n: usize, s: &ScoutResult) {
-    reverse_all(a, n);
+pub fn stable_reverse<V: Arr>(a: V, n: usize, s: &ScoutResult) -> Result<(), Halt> {
+    reverse_all(a, n)?;
     if s.descents == n - 1 {
-        return; // strictly decreasing: no ties
+        return Ok(()); // strictly decreasing: no ties
     }
     if s.tracking {
         for j in 0..s.runs {
@@ -46,25 +45,34 @@ pub fn stable_reverse<V: Arr>(a: V, n: usize, s: &ScoutResult) {
                 continue;
             }
             if hi - lo > 1 {
-                reverse_range(a, n - hi, n - lo); // the group's image after the reversal
+                reverse_range(a, n - hi, n - lo)?; // the group's image after the reversal
             }
         }
-        return;
+        return Ok(());
     }
     let mut i = 0;
+    let mut paid = 0usize; // the elements of the scan the stop budget has covered
     while i < n {
         let mut j = i + 1;
         let first = a.get(i);
         while j < n {
+            if V::P::ACTIVE && j >= paid {
+                paid = a.stop().span(j, n)?;
+            }
             let cur = a.get(j);
             if a.less(first, cur) || a.less(cur, first) {
                 break;
             }
             j += 1;
         }
+        if V::P::ACTIVE && paid > j {
+            a.stop().refund(paid - j); // the reversal asks the budget itself
+            paid = j;
+        }
         if j - i > 1 {
-            reverse_range(a, i, j);
+            reverse_range(a, i, j)?;
         }
         i = j;
     }
+    Ok(())
 }

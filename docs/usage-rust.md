@@ -85,6 +85,52 @@ unsafe impl brainsort::PlainBytes for Point {}
 brainsort::sort_by_inferred(&mut points, |a, b| a.y.total_cmp(&b.y));
 ```
 
+## Stop a sort
+
+Every sort has an `_until` twin that takes a check, any `FnMut() -> bool`,
+asks it between stretches of work and gives up when it returns true:
+
+```rust
+use std::time::Instant;
+let deadline = Instant::now() + limit;
+match brainsort::sort_by_key_until(&mut rows, |r| r.id, || Instant::now() >= deadline) {
+    Ok(()) => { /* sorted */ }
+    Err(brainsort::Stopped) => { /* every element still there, in some order */ }
+}
+```
+
+`sort_until`, `sort_by_key_until`, `sort_by_key_ref_until`, `sort_by_until`
+and `sort_by_inferred_until` take the same arguments as the sorts without
+`_until` plus the check, and give the same result when it never says stop.
+
+- **When it is asked.** Before the first pass, then at least once per
+  `brainsort::STOP_BLOCK` (4,096) units of work: an element handled by a
+  pass (the prescan, the record build, every radix, counting, partition and
+  split pass, every merge, the permutation), a call of your key function or
+  comparator, an entry of a count table. Only fixed-size steps run whole
+  between two asks: a small sort of up to 32 elements, a count table of up
+  to 65,536 entries, the sample of up to 512 elements a radix part is
+  planned from. A slice of up to 32 elements is sorted without asking. The
+  check costs about one call per 4,096 units, so a clock read is fine; for
+  a check from another thread use an `AtomicBool`:
+  `|| flag.load(Ordering::Relaxed)`.
+- **What a stop leaves.** A permutation of the input: every element
+  exactly once, none dropped or duplicated, in an unspecified order (often
+  the input order: most routes sort records and move your elements only at
+  the end). After the check returned true it is not asked again and your
+  key function and comparator are not called; the sort returns after at
+  most one copy of the slice. The last copy of the sorted elements into the
+  slice runs to its end once begun.
+- **What it costs.** Nothing for the sorts without `_until`: they are the
+  same code with a check that cannot stop, resolved at compile time. The
+  `_until` sorts by key cost what their twins cost, a few percent at most
+  with a clock read as the check. `sort_by_until` uses the crate's own
+  merge sort where `sort_by` uses the standard library's, which cannot be
+  stopped: about 1.4 times the time on small elements, up to 2.7 times on
+  64-byte rows. Prefer a key, or `sort_by_inferred_until`, when it matters.
+- **Panics.** A check that panics is a key function that panics: every
+  element stays in the slice, exactly once.
+
 ## Keys
 
 | key | order |
@@ -136,7 +182,8 @@ as bare keys, without an index, and written back.
   comparator on elements over 16 bytes uses 4 bytes per element for the
   indices instead of the records. Sorted and reversed input, and nearly
   sorted elements of up to 16 bytes (64 with a comparator), need no
-  memory beyond the displaced elements.
+  memory beyond the displaced elements. `sort_by_until` uses a buffer of
+  n elements for its merges; without it, it sorts in place.
 - **Memory is kept.** Freed blocks of 64 KiB and more are kept, up to
   32 MiB, for the next sort of the process. `set_memory_cache_limit(bytes)`
   changes the limit (0 disables the cache); `release_memory()` frees the
@@ -145,7 +192,7 @@ as bare keys, without an index, and written back.
   standard library's stable sort; allocation never aborts inside the
   library. A key function that panics during the first pass over the keys
   leaves the slice unchanged; one that panics later (the nearly sorted
-  route compares elements again), or a comparator that panics, leaves
+  route compares elements again), a comparator or a stop check that panics, leaves
   every element in the slice, exactly once, in an unspecified order; the
   comparison sort of elements over 16 bytes runs on indices and moves
   nothing before its last comparison. A comparator that is not a total

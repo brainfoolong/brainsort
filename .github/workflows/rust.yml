@@ -154,12 +154,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      # The stop budget is 64 units instead of 4096 here, so that the small
+      # inputs Miri can afford are stopped inside their passes too.
       - name: Miri
         env:
-          RUSTFLAGS: --cfg brainsort_no_simd
+          RUSTFLAGS: --cfg brainsort_no_simd --cfg brainsort_small_stop_block
           MIRIFLAGS: -Zmiri-strict-provenance
           BRAINSORT_TEST_QUICK: 1
-        run: cargo miri test -p brainsort --all-features --lib --test fuzz_smoke --test alloc_failure --test panic_safety
+        run: cargo miri test -p brainsort --all-features --lib --test fuzz_smoke --test alloc_failure --test panic_safety --test stop --test budget
 
   sanitizer:
     name: AddressSanitizer (vector build)

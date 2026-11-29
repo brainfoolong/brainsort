@@ -4,7 +4,8 @@
 //! displaced ones are sorted, and one backward merge puts them back.
 //! O(n + k log k) for k displaced elements, memory O(k).
 use super::{MAX_POP, RING};
-use crate::view::{AllocError, Arr, Hooks, IdxView};
+use crate::stop::Meter;
+use crate::view::{AllocError, Arr, Halt, Hooks, IdxView, Poll};
 use core::ptr::NonNull;
 
 /// Growable arrays for the displaced elements: the element, its original
@@ -47,14 +48,16 @@ impl<V: Arr> DispBuf<V> {
     pub fn capacity(&self) -> usize {
         self.cap
     }
-    /// Doubles the capacity; false (nothing changed) if the memory is not there.
-    pub fn grow(&mut self) -> bool {
+    /// Doubles the capacity; Ok(false) (nothing changed) if the memory is
+    /// not there. The copy is a pass over the entries: a stop between its
+    /// stretches frees the new arrays and leaves the old ones as they were.
+    pub fn grow(&mut self, stop: V::P) -> Result<bool, Halt> {
         let ncap = self.cap * 2;
-        let Ok(ne) = V::alloc_array::<V::T>(ncap) else { return false };
+        let Ok(ne) = V::alloc_array::<V::T>(ncap) else { return Ok(false) };
         let Ok(np) = V::alloc_array::<u32>(ncap) else {
             // SAFETY: just allocated with ncap.
             unsafe { V::free_array(ne, ncap) };
-            return false;
+            return Ok(false);
         };
         let Ok(nr) = V::alloc_array::<u32>(ncap) else {
             // SAFETY: just allocated with ncap.
@@ -62,20 +65,36 @@ impl<V: Arr> DispBuf<V> {
                 V::free_array(ne, ncap);
                 V::free_array(np, ncap);
             }
-            return false;
+            return Ok(false);
         };
-        // SAFETY: the old arrays hold cap entries, the new ones ncap >= cap.
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.elem.as_ptr(), ne.as_ptr(), self.cap);
-            core::ptr::copy_nonoverlapping(self.pos.as_ptr(), np.as_ptr(), self.cap);
-            core::ptr::copy_nonoverlapping(self.rank.as_ptr(), nr.as_ptr(), self.cap);
+        let mut i = 0;
+        while i < self.cap {
+            let end = match stop.span(i, self.cap) {
+                Ok(end) => end,
+                Err(e) => {
+                    // SAFETY: just allocated with ncap; nothing refers to them.
+                    unsafe {
+                        V::free_array(ne, ncap);
+                        V::free_array(np, ncap);
+                        V::free_array(nr, ncap);
+                    }
+                    return Err(e);
+                }
+            };
+            // SAFETY: the old arrays hold cap entries, the new ones ncap >= cap.
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.elem.as_ptr().add(i), ne.as_ptr().add(i), end - i);
+                core::ptr::copy_nonoverlapping(self.pos.as_ptr().add(i), np.as_ptr().add(i), end - i);
+                core::ptr::copy_nonoverlapping(self.rank.as_ptr().add(i), nr.as_ptr().add(i), end - i);
+            }
+            i = end;
         }
         self.release();
         self.elem = ne;
         self.pos = np;
         self.rank = nr;
         self.cap = ncap;
-        true
+        Ok(true)
     }
     /// Displaced element `i`.
     #[inline(always)]
@@ -233,14 +252,17 @@ impl<V: Arr> Drop for Route3<V> {
 /// Route 3. The kept (in-order) elements are compacted to a[0,nk) as the
 /// scan goes; displaced elements are moved to a side buffer with their
 /// original position. Returns Ok(false), with the array restored to its
-/// input order, if too many elements turn out to be displaced.
+/// input order, if too many elements turn out to be displaced. A stop
+/// (`Err(Halt::Stopped)`) comes only where the route state is consistent:
+/// before the merge the array is restored to its input order, during it
+/// the elements not merged yet are put into the gap, as on a panic.
 ///
 /// Stability without storing every kept position: for a displaced element
 /// d let rank(d) be the number of kept elements that precede it in the
 /// input. Recording the kept-stack height at the moment d was pulled out
 /// and taking the suffix minimum over later pull-outs gives exactly that
 /// number, because the stack only ever loses elements from the top.
-pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, AllocError> {
+pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, Halt> {
     let counted = <V::H as Hooks>::COUNTED;
     let limit = n / 8;
     let mut g = Route3::<V> { a, disp: DispBuf::<V>::new(256.min(limit + 1))?, idx_buf: None, nk: 0, nd: 0, scanned: 0, phase: 0, idx: None, ik: 0, id: 0 };
@@ -261,15 +283,24 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, AllocError> {
     let wr = |i: usize, v: V::T| {
         if counted { a.set(i, v) } else { unsafe { *p.add(i) = v } }
     };
-    let give_up = |g: &mut Route3<V>| -> Result<bool, AllocError> {
+    let give_up = |g: &mut Route3<V>| -> Result<bool, Halt> {
         g.phase = 2;
         restore_displaced(g.a, &mut g.disp, g.nd, g.nk, g.scanned);
         Ok(false)
     };
+    let stop = a.stop();
+    // A unit per element and per comparison (the comparisons may be the
+    // caller's). Every tick comes before element i is placed, so a stop
+    // there restores [0, i), as a panic in the comparison would.
+    let mut meter = Meter::new(stop);
     for i in 0..n {
         g.scanned = i;
+        meter.tick()?;
         let it = rd(i);
-        if g.nk == 0 || !a.less(it, k1) {
+        if g.nk == 0 || {
+            meter.tick()?;
+            !a.less(it, k1)
+        } {
             // extends the sorted subsequence
             ring[g.nk & (RING - 1)] = i as u32;
             wr(g.nk, it);
@@ -279,7 +310,10 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, AllocError> {
             continue;
         }
         let mut pops = 0usize;
-        if g.nk == 1 || !a.less(it, k2) {
+        if g.nk == 1 || {
+            meter.tick()?;
+            !a.less(it, k2)
+        } {
             pops = 1;
         } else {
             for j in 2..=MAX_POP {
@@ -288,6 +322,7 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, AllocError> {
                     pops = j;
                     break;
                 }
+                meter.tick()?;
                 if !a.less(it, rd(g.nk - 1 - j)) {
                     pops = j;
                     break;
@@ -299,7 +334,8 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, AllocError> {
             return give_up(&mut g);
         }
         while g.nd + pops.max(1) > g.disp.capacity() {
-            if !g.disp.grow() {
+            meter.settle(); // the copy asks the budget itself
+            if !g.disp.grow(stop)? {
                 return give_up(&mut g);
             }
         }
@@ -328,6 +364,7 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, AllocError> {
         k1 = it;
         k2 = if g.nk >= 2 { rd(g.nk - 2) } else { V::T::default() };
     }
+    drop(meter);
     g.scanned = n;
     let (nk, nd) = (g.nk, g.nd);
     if nd == 0 {
@@ -339,13 +376,19 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, AllocError> {
     {
         let r = g.disp.ranks();
         // SAFETY: nd <= cap entries.
-        unsafe {
-            let mut mn = *r.add(nd - 1);
-            for t in (0..nd).rev() {
-                if *r.add(t) < mn {
-                    mn = *r.add(t);
+        let mut mn = unsafe { *r.add(nd - 1) };
+        let mut t = nd;
+        while t > 0 {
+            let start = stop.span_back(0, t)?;
+            while t > start {
+                t -= 1;
+                // SAFETY: t < nd <= cap entries.
+                unsafe {
+                    if *r.add(t) < mn {
+                        mn = *r.add(t);
+                    }
+                    *r.add(t) = mn;
                 }
-                *r.add(t) = mn;
             }
         }
     }
@@ -363,19 +406,28 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, AllocError> {
         Err(_) => return give_up(&mut g),
     };
     let idx = IdxView::<V::H>::new(idx_ptr.as_ptr(), 2 * nd);
-    for t in 0..nd {
-        idx.set(t, t as u32);
+    let mut t0 = 0;
+    while t0 < nd {
+        let end = stop.span(t0, nd)?;
+        for t in t0..end {
+            idx.set(t, t as u32);
+        }
+        t0 = end;
     }
     {
         let (mut src, mut dst) = (0usize, nd); // halves of idx_buf
         let mut width = 1;
         while width < nd {
             let mut lo = 0;
+            let mut paid = 0usize; // the outputs of this level the stop budget has covered
             while lo < nd {
                 let mid = (lo + width).min(nd);
                 let hi = (lo + 2 * width).min(nd);
                 let (mut i, mut j, mut o) = (lo, mid, lo);
                 while i < mid && j < hi {
+                    if V::P::ACTIVE && o >= paid {
+                        paid = stop.span(o, nd)?;
+                    }
                     let (pi, pj) = (idx.get(src + i), idx.get(src + j));
                     // Reads in one fixed order, so the counted numbers are
                     // the same everywhere.
@@ -397,11 +449,17 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, AllocError> {
                     o += 1;
                 }
                 while i < mid {
+                    if V::P::ACTIVE && o >= paid {
+                        paid = stop.span(o, nd)?;
+                    }
                     idx.set(dst + o, idx.get(src + i));
                     o += 1;
                     i += 1;
                 }
                 while j < hi {
+                    if V::P::ACTIVE && o >= paid {
+                        paid = stop.span(o, nd)?;
+                    }
                     idx.set(dst + o, idx.get(src + j));
                     o += 1;
                     j += 1;
@@ -412,8 +470,13 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, AllocError> {
             width *= 2;
         }
         if src != 0 {
-            for t in 0..nd {
-                idx.set(t, idx.get(nd + t));
+            let mut t0 = 0;
+            while t0 < nd {
+                let end = stop.span(t0, nd)?;
+                for t in t0..end {
+                    idx.set(t, idx.get(nd + t));
+                }
+                t0 = end;
             }
         }
     }
@@ -433,13 +496,17 @@ pub fn sort_displaced<V: Arr>(a: V, n: usize) -> Result<bool, AllocError> {
     let mut ed = g.disp.elem(t as usize);
     if g.ik > 0 {
         let mut ek = a.get(g.ik - 1);
+        // A unit per comparison, ticked where a[0,ik) is kept, a[o,n) merged
+        // and idx[0,id) still to go: the guard puts those into the gap if
+        // this stops.
+        let mut meter = Meter::new(stop);
         loop {
+            meter.tick()?;
             let take_kept = if a.less(ed, ek) {
                 true
-            } else if a.less(ek, ed) {
-                false
             } else {
-                g.ik - 1 >= g.disp.rank(t as usize) as usize
+                meter.tick()?;
+                if a.less(ek, ed) { false } else { g.ik - 1 >= g.disp.rank(t as usize) as usize }
             };
             if take_kept {
                 o -= 1;

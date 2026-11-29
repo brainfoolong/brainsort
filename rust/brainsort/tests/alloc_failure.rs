@@ -3,7 +3,7 @@
 //! and the result must still be sorted, stable and leak nothing.
 #![cfg(feature = "__internals")]
 mod common;
-use brainsort::internals::{Alloc, AllocError, ByRef, Identity, sort_by_impl, sort_by_key_impl};
+use brainsort::internals::{Alloc, AllocError, ByRef, Identity, Poller, sort_by_impl, sort_by_key_impl, sort_by_key_with, sort_by_with};
 use common::*;
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -181,4 +181,70 @@ fn every_allocation_point() {
     case::<String>("String", "few_unique", 3000);
     case::<(i64, i64)>("(i64, i64)", "random", 2000);
     case::<(i32, String)>("(i32, String)", "random", 2000);
+}
+
+/// The sorts that can be stopped, at every allocation point, by key and by
+/// comparator: with a check that never stops the result is sorted, with one
+/// that stops after half of the asks of a whole sort it is sorted or a
+/// permutation, and no scratch leaks either way. Their comparison sort
+/// without its buffer is the in-place merge sort, which a failure of that
+/// buffer reaches.
+fn until_case<K: Gen + Clone + Natural + brainsort::Key + std::fmt::Debug>(name: &str, pattern: &str, n: usize) {
+    let n = if cfg!(miri) { n / 10 } else { n };
+    let input = make_input::<K>(pattern, n, 41 + n as u64, &mut Pool);
+    let all: Vec<u32> = (0..n as u32).collect();
+    type Sort<'a, K> = &'a dyn Fn(&mut [Tagged<K>], &mut dyn FnMut() -> bool) -> bool;
+    let by_key: Sort<K> = &|v, stop| {
+        let mut p = Poller::new(stop);
+        sort_by_key_with::<_, _, FailAlloc, _>(v, ByRef(key_of::<K>), p.handle()).is_ok()
+    };
+    let by_cmp: Sort<K> = &|v, stop| {
+        let mut p = Poller::new(stop);
+        sort_by_with::<_, FailAlloc, _, _>(v, |a: &Tagged<K>, b: &Tagged<K>| a.key.natural_cmp(&b.key), p.handle()).is_ok()
+    };
+    for (form, sort) in [("by key", by_key), ("by comparator", by_cmp)] {
+        let ctx = format!("{name}/{pattern} {form}");
+        reset(usize::MAX);
+        let asks = std::cell::Cell::new(0usize);
+        let mut v = input.clone();
+        assert!(sort(&mut v, &mut || {
+            asks.set(asks.get() + 1);
+            false
+        }));
+        verify(&v, n, &format!("{ctx} baseline"));
+        let (total, half) = (COUNT.with(|c| c.get()), asks.get() / 2);
+        assert_eq!(LIVE.with(|l| l.get()), 0, "{ctx}: scratch leaked");
+        for k in 0..=total {
+            reset(k);
+            let mut v = input.clone();
+            assert!(sort(&mut v, &mut || false));
+            verify(&v, n, &format!("{ctx} allocation {k} of {total} failed"));
+            assert_eq!(LIVE.with(|l| l.get()), 0, "{ctx} allocation {k} failed: scratch leaked");
+            reset(k);
+            let mut v = input.clone();
+            let calls = std::cell::Cell::new(0usize);
+            let done = sort(&mut v, &mut || {
+                calls.set(calls.get() + 1);
+                calls.get() > half
+            });
+            if done {
+                verify(&v, n, &format!("{ctx} allocation {k} failed, not stopped"));
+            } else {
+                let mut ids: Vec<u32> = v.iter().map(|t| t.id).collect();
+                ids.sort_unstable();
+                assert_eq!(ids, all, "{ctx} allocation {k} failed, stopped: a permutation");
+            }
+            assert_eq!(LIVE.with(|l| l.get()), 0, "{ctx} allocation {k} failed, stopped: scratch leaked");
+        }
+    }
+}
+
+#[test]
+fn every_allocation_point_of_the_sorts_that_can_be_stopped() {
+    until_case::<i32>("i32", "random", 5000);
+    until_case::<i32>("i32", "nearly_sorted", 20000);
+    until_case::<i32>("i32", "runs", 5000);
+    until_case::<f64>("f64", "few_unique", 5000);
+    until_case::<String>("String", "random", 3000);
+    until_case::<(i32, String)>("(i32, String)", "random", 2000);
 }

@@ -1,7 +1,7 @@
 //! The stable LSD radix core: digit plans, key functions, prefix sums and
 //! the fused scatter passes. The port of `radix.hpp` (the parts brainsort
 //! uses).
-use crate::view::{Arr, Elem, Hooks, RadixKey, Stat, pext_soft};
+use crate::view::{Arr, Elem, Halt, Hooks, Poll, RadixKey, Stat, pext_soft};
 
 /// 64-bit keys with 8-bit digits.
 pub const MAX_PASSES: usize = 8;
@@ -176,7 +176,9 @@ pub fn live_passes(plan: &DigitPlan, keymask: u64, order: &mut [usize; MAX_PASSE
 /// counts of each following pass are built while the previous one scatters,
 /// so the two tables alternate. The data ends up in `s` or `d` as
 /// `result_in_src` asks, or, when `free` is set, wherever the last pass left
-/// it; the return value says whether that is `s` either way.
+/// it; the return value says whether that is `s` either way. Every pass
+/// asks the stop between stretches, and so does each count table before it
+/// is cleared or summed.
 ///
 /// # Safety
 /// `tab[0]` and `tab[1]` point at `plan.width()` entries each (the same
@@ -194,8 +196,9 @@ pub unsafe fn radix_passes<V: Arr, F: KeyFn<V>>(
     tab: [*mut u32; 2],
     result_in_src: bool,
     free: bool,
-) -> bool {
+) -> Result<bool, Halt> {
     let width = plan.width();
+    let stop = s.stop();
     let mut in_src = true;
     for q in q0..live {
         let p = order[q];
@@ -206,61 +209,78 @@ pub unsafe fn radix_passes<V: Arr, F: KeyFn<V>>(
             V::H::stat(Stat::RadixPasses, 1);
             V::H::on_table_sweep(h as *const u8, 1usize << plan.bits[p], 4, true, true);
         }
+        stop.step(1usize << plan.bits[p])?;
         prefix_sums(h, 1usize << plan.bits[p]);
         if q + 1 < live {
             let p2 = order[q + 1];
             let h2 = tab[(q + 1) & 1];
             let shift2 = plan.shift[p2];
             let mask2 = (1u32 << plan.bits[p2]) - 1;
+            stop.step(width)?;
             // SAFETY: h2 has width entries.
             unsafe { core::ptr::write_bytes(h2, 0, width) };
             if V::H::COUNTED {
                 V::H::on_table_sweep(h2 as *const u8, width, 4, false, true);
             }
-            for i in 0..n {
-                let e = s.get(i);
-                let u = key.key(e);
-                let dg = (u >> shift).as_u32() & mask;
-                let dg2 = (u >> shift2).as_u32() & mask2;
-                if V::H::COUNTED {
-                    V::H::on_table_rw(h.wrapping_add(dg as usize) as *const u8, 4);
-                    V::H::on_table_rw(h2.wrapping_add(dg2 as usize) as *const u8, 4);
+            let mut i0 = 0;
+            while i0 < n {
+                let end = stop.span(i0, n)?;
+                for i in i0..end {
+                    let e = s.get(i);
+                    let u = key.key(e);
+                    let dg = (u >> shift).as_u32() & mask;
+                    let dg2 = (u >> shift2).as_u32() & mask2;
+                    if V::H::COUNTED {
+                        V::H::on_table_rw(h.wrapping_add(dg as usize) as *const u8, 4);
+                        V::H::on_table_rw(h2.wrapping_add(dg2 as usize) as *const u8, 4);
+                    }
+                    // SAFETY: dg < 2^bits <= width; dg2 likewise.
+                    unsafe {
+                        let slot = h.add(dg as usize);
+                        d.set(*slot as usize, e);
+                        *slot += 1;
+                        *h2.add(dg2 as usize) += 1;
+                    }
                 }
-                // SAFETY: dg < 2^bits <= width; dg2 likewise.
-                unsafe {
-                    let slot = h.add(dg as usize);
-                    d.set(*slot as usize, e);
-                    *slot += 1;
-                    *h2.add(dg2 as usize) += 1;
-                }
+                i0 = end;
             }
         } else {
-            for i in 0..n {
-                let e = s.get(i);
-                let dg = (key.key(e) >> shift).as_u32() & mask;
-                if V::H::COUNTED {
-                    V::H::on_table_rw(h.wrapping_add(dg as usize) as *const u8, 4);
+            let mut i0 = 0;
+            while i0 < n {
+                let end = stop.span(i0, n)?;
+                for i in i0..end {
+                    let e = s.get(i);
+                    let dg = (key.key(e) >> shift).as_u32() & mask;
+                    if V::H::COUNTED {
+                        V::H::on_table_rw(h.wrapping_add(dg as usize) as *const u8, 4);
+                    }
+                    // SAFETY: dg < width.
+                    unsafe {
+                        let slot = h.add(dg as usize);
+                        d.set(*slot as usize, e);
+                        *slot += 1;
+                    }
                 }
-                // SAFETY: dg < width.
-                unsafe {
-                    let slot = h.add(dg as usize);
-                    d.set(*slot as usize, e);
-                    *slot += 1;
-                }
+                i0 = end;
             }
         }
         core::mem::swap(&mut s, &mut d);
         in_src = !in_src;
     }
     if free {
-        return in_src;
+        return Ok(in_src);
     }
     if in_src != result_in_src {
-        for i in 0..n {
-            d.set(i, s.get(i));
+        let mut i0 = 0;
+        while i0 < n {
+            let end = stop.span(i0, n)?;
+            for i in i0..end {
+                d.set(i, s.get(i));
+            }
+            i0 = end;
         }
     }
-    result_in_src
+    Ok(result_in_src)
 }
 
 #[cfg(test)]

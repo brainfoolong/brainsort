@@ -12,6 +12,11 @@
 //! input reaches the routes that start at thousands of elements (the key
 //! inference, the scatter beyond the cache, the index route) without the
 //! fuzzer having to produce the bytes.
+//!
+//! The sorts by key and by comparator run a second time through their
+//! `_until` form, with a check that stops after a number of asks the input
+//! chooses: a finished sort is checked as above, a stopped one for being a
+//! permutation.
 #![allow(dead_code)]
 use brainsort::Desc;
 use std::cmp::Ordering;
@@ -92,8 +97,30 @@ fn check<K>(out: &[Tagged<K>], n: usize, cmp: impl Fn(&K, &K) -> Ordering, what:
 }
 fn run<K: brainsort::Key + Ord + Clone>(mut v: Vec<Tagged<K>>, what: &str) {
     let n = v.len();
+    let mut w = v.clone();
     brainsort::sort_by_key_ref(&mut v, |t| &t.key);
     check(&v, n, |a, b| a.cmp(b), what);
+    let r = brainsort::sort_by_key_ref_until(&mut w, |t| &t.key, stop_after(n));
+    checked_or_permuted(&w, n, r.is_ok(), |a, b| a.cmp(b), what);
+}
+/// A check that says stop on the (k+1)-th ask, k chosen by the size.
+fn stop_after(n: usize) -> impl FnMut() -> bool {
+    let k = mix(n as u64) % 24;
+    let mut calls = 0u64;
+    move || {
+        calls += 1;
+        calls > k
+    }
+}
+fn checked_or_permuted<K>(out: &[Tagged<K>], n: usize, finished: bool, cmp: impl Fn(&K, &K) -> Ordering, what: &str) {
+    if finished {
+        return check(out, n, cmp, &format!("{what} (until)"));
+    }
+    let mut seen = vec![false; n];
+    assert_eq!(out.len(), n, "{what} (stopped): size changed");
+    for t in out {
+        assert!((t.id as usize) < n && !std::mem::replace(&mut seen[t.id as usize], true), "{what} (stopped): not a permutation");
+    }
 }
 
 fn mix(x: u64) -> u64 {
@@ -273,8 +300,11 @@ pub fn fuzz_one(data: &[u8]) {
             // a comparator on 16-byte elements: the in-place routes and the comparison sort
             let mut v: Vec<Tagged<u64>> = (0..repeat).flat_map(|_| data.chunks_exact(2)).enumerate().map(|(i, c)| Tagged { key: u16::from_le_bytes([c[0], c[1]]) as u64 * 3, id: i as u32 }).collect();
             let n = v.len();
+            let mut w = v.clone();
             brainsort::sort_by(&mut v, |a, b| a.key.cmp(&b.key));
             check(&v, n, |a, b| a.cmp(b), "comparator");
+            let r = brainsort::sort_by_until(&mut w, |a, b| a.key.cmp(&b.key), stop_after(n));
+            checked_or_permuted(&w, n, r.is_ok(), |a, b| a.cmp(b), "comparator");
         }
         _ => {
             // a comparator that is not an order, or an order the inference

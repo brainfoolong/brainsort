@@ -97,6 +97,9 @@ The tests take `BRAINSORT_TEST_QUICK=1` to cap the sizes (what Miri and
 the sanitizer runs use) and `--ignored large_inputs` for ten million
 elements. The scalar code is tested with `RUSTFLAGS="--cfg brainsort_no_simd"`,
 the compile-time vector build with `RUSTFLAGS="-C target-feature=+avx2,+bmi2"`.
+`--cfg brainsort_small_stop_block` shrinks the budget of the sorts that can
+be stopped from 4,096 units to 64, so small inputs are stopped inside their
+passes (what the Miri job runs with).
 The other checks of CI, by hand:
 
 ```sh
@@ -105,7 +108,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo +nightly doc -p brainsort --no-deps --all-features               # RUSTDOCFLAGS="-D warnings --cfg docsrs"
 cargo +1.86.0 check -p brainsort --all-features --all-targets           # the minimum Rust version
 cargo check -p brainsort --no-default-features --target thumbv7em-none-eabi   # no_std
-cargo +nightly miri test -p brainsort --all-features --lib --test fuzz_smoke --test alloc_failure --test panic_safety   # RUSTFLAGS="--cfg brainsort_no_simd" BRAINSORT_TEST_QUICK=1
+cargo +nightly miri test -p brainsort --all-features --lib --test fuzz_smoke --test alloc_failure --test panic_safety --test stop --test budget   # RUSTFLAGS="--cfg brainsort_no_simd --cfg brainsort_small_stop_block" BRAINSORT_TEST_QUICK=1
 cargo deny check                                                        # licenses, advisories, bans
 cargo publish -p brainsort --dry-run
 cd brainsort && cargo +nightly fuzz run sort -- -max_total_time=180     # needs cargo-fuzz

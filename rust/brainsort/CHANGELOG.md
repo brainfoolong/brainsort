@@ -4,6 +4,30 @@ The crate follows the version of the C++ library: one number, one
 algorithm. Notable changes per version; the format is
 [Keep a Changelog](https://keepachangelog.com/).
 
+## Unreleased
+
+- Sorts that can be stopped: `sort_until`, `sort_by_key_until`,
+  `sort_by_key_ref_until`, `sort_by_until` and `sort_by_inferred_until`
+  take a `Stop` check (any `FnMut() -> bool`) and return
+  `Result<(), Stopped>`. The check is asked before the first pass and then
+  at least once per `STOP_BLOCK` (4,096) units of work, an element handled
+  by a pass, a key or comparator call, a count-table entry, in every pass:
+  the prescan, the record build, every radix, counting, split, partition
+  and merge pass, the vector kernels, the comparison sort and the final
+  permutation. A stop leaves a permutation of the input in the slice, every
+  element exactly once, and returns `Err(Stopped)`; the check is not asked
+  again and no key function or comparator is called after it. The
+  comparator sorts that can be stopped use the crate's own merge sort (runs
+  of 32 merged bottom-up on the elements, in place without its buffer)
+  where `sort_by` uses the standard library's: about 1.4x the time of
+  `sort_by` on small elements, up to 2.7x on 64-byte rows; the sorts by key
+  and `sort_by_inferred_until` cost what their twins cost. The existing
+  sorts are the same code with a check that cannot stop, compiled away:
+  their golden counts and their timings are unchanged (decision 0019). On
+  a million indices sorted by key, `sort_by_key_until` returns within
+  0.13 ms of its deadline where a key function that stops reading keys
+  overran it by 22 to 39 ms.
+
 ## 0.5.0
 
 - `sort_by` merges long natural runs before the standard library's stable

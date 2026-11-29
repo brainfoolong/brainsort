@@ -29,6 +29,8 @@ brainsort::sort_by_key(&mut rows, |r| (r.id, brainsort::Desc(r.score)));
 brainsort::sort_by(&mut rows, |a, b| a.name.cmp(&b.name));       // a comparator
 let mut ids = vec![3u64, 1, 2];
 brainsort::sort_by_inferred(&mut ids, |a, b| b.cmp(a));          // a comparator whose key is inferred
+let deadline = std::time::Instant::now() + std::time::Duration::from_millis(5);
+let done = brainsort::sort_until(&mut ids, || std::time::Instant::now() >= deadline); // stops when asked to
 ```
 
 Every sort is stable. Keys can be any integer, `bool`, `char`, `f32`,
@@ -61,6 +63,13 @@ be anything: they are permuted once, after the keys were sorted.
   stable sort with the same order. A key function that panics during the
   first pass leaves the slice unchanged; later, every element is still in
   the slice, in an unspecified order.
+- **Stopping.** Every sort has an `_until` twin (`sort_until`,
+  `sort_by_key_until`, ...) that asks a check, any `FnMut() -> bool`,
+  before its first pass and at least once per 4,096 units of work (an
+  element of a pass, a key or comparator call), and returns
+  `Err(Stopped)` once it says stop. The slice then holds every element
+  exactly once, in an unspecified order. The sorts without a check are the
+  same code with the check compiled away.
 - **Limits.** At most 2^32 - 1 elements per call and strings shorter than
   2^32 bytes; beyond either, the standard library's stable sort.
 

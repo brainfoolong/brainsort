@@ -62,7 +62,15 @@ brainsort::sort_by_key(&mut rows, |r| r.id);                     // by a key
 brainsort::sort_by_key_ref(&mut rows, |r| r.name.as_str());      // by a borrowed key
 brainsort::sort_by_key(&mut rows, |r| (r.id, brainsort::Desc(r.score)));
 brainsort::sort_by(&mut rows, |a, b| a.name.cmp(&b.name));       // a comparator
+brainsort::sort_by_key_until(&mut rows, |r| r.id, || Instant::now() >= deadline)?; // stops when asked to
 ```
+
+Every Rust sort has an `_until` twin that asks a check between stretches of
+work (at least once per 4,096 elements of a pass or key and comparator
+calls) and returns `Err(Stopped)` with every element still in the slice
+once the check says stop; the sorts without a check are the same code with
+it compiled away ([docs/decisions/0019.md](docs/decisions/0019.md)). The
+C++ library has no counterpart yet.
 
 The crate is a port of the C++ function by function, and its test suite
 holds it to the C++ golden numbers: every element read and write, every

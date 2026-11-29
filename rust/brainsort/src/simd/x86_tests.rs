@@ -20,7 +20,7 @@ use crate::cpu::{have_avx2, have_bmi2};
 use crate::memory::DefaultAlloc;
 use crate::radix::{PextKeySoft, prefix_scalar};
 use crate::record::{Key32, Key64, Rec32, Rec64};
-use crate::view::{NoHooks, View};
+use crate::view::{NoHooks, NoPoll, View};
 use alloc::vec::Vec;
 
 type V<T> = View<T, NoHooks, DefaultAlloc>;
@@ -92,7 +92,7 @@ fn check_reverse<T: Copy + PartialEq + core::fmt::Debug>(make: impl Fn(u64) -> T
         let mut a = v.clone();
         let mut b = v.clone();
         // SAFETY: AVX2 was checked by the caller; a holds n elements of 4, 8 or 16 bytes.
-        unsafe { reverse_avx2::<T>(a.as_mut_ptr(), n) };
+        unsafe { reverse_avx2::<T, NoPoll>(a.as_mut_ptr(), n, NoPoll).unwrap() };
         b.reverse();
         assert_eq!(bytes(&a), bytes(&b), "reverse of {n} elements of {} bytes", core::mem::size_of::<T>());
     }
@@ -180,8 +180,8 @@ fn check_split_forward<T: Gen>() {
                 let (mut ga, mut gb) = (0usize, 0usize);
                 let (mut ma, mut mb) = (0u64, 0u64);
                 // SAFETY: AVX2 was checked; the views hold n and cap elements.
-                let ra = unsafe { split_forward_avx2::<V<T>>(V::new(a.as_mut_ptr(), n), V::new(ba.as_mut_ptr(), cap), n, cap, pivot, &mut ga, Some(&mut ma)) };
-                let rb = split_forward_scalar::<V<T>>(V::new(b.as_mut_ptr(), n), V::new(bb.as_mut_ptr(), cap), n, cap, T::radix_key(pivot, 0).to_u64(), 0, &mut gb, Some(&mut mb));
+                let ra = unsafe { split_forward_avx2::<V<T>>(V::new(a.as_mut_ptr(), n), V::new(ba.as_mut_ptr(), cap), n, cap, pivot, &mut ga, Some(&mut ma)).unwrap() };
+                let rb = split_forward_scalar::<V<T>>(V::new(b.as_mut_ptr(), n), V::new(bb.as_mut_ptr(), cap), n, cap, T::radix_key(pivot, 0).to_u64(), 0, &mut gb, Some(&mut mb)).unwrap();
                 let what = alloc::format!("split_forward of {n} elements of {} bytes, cap {cap}, small {small}", core::mem::size_of::<T>());
                 assert_eq!(ra, rb, "{what}: result");
                 if ra {
@@ -246,8 +246,8 @@ fn check_split2<T: Gen>() {
                 let (mut la, mut lb, mut ha, mut hb, mut ga, mut gb) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
                 let (mut ka, mut kb) = (true, true);
                 // SAFETY: AVX2 was checked; the views hold n and cap elements.
-                let ra = unsafe { split2_avx2::<V<T>>(V::new(a.as_mut_ptr(), n), V::new(ba.as_mut_ptr(), cap), n, cap, &vk, t1, t2, t3, &mut xa, &mut la, &mut ha, &mut ga, &mut ka) };
-                let rb = split2_scalar::<V<T>>(V::new(b.as_mut_ptr(), n), V::new(bb.as_mut_ptr(), cap), n, cap, 0, &vk, t1, t2, t3, &mut xb, &mut lb, &mut hb, &mut gb, &mut kb);
+                let ra = unsafe { split2_avx2::<V<T>>(V::new(a.as_mut_ptr(), n), V::new(ba.as_mut_ptr(), cap), n, cap, &vk, t1, t2, t3, &mut xa, &mut la, &mut ha, &mut ga, &mut ka).unwrap() };
+                let rb = split2_scalar::<V<T>>(V::new(b.as_mut_ptr(), n), V::new(bb.as_mut_ptr(), cap), n, cap, 0, &vk, t1, t2, t3, &mut xb, &mut lb, &mut hb, &mut gb, &mut kb).unwrap();
                 let what = alloc::format!("split2 of {n} elements of {} bytes, cap {cap}, unknown {unknown}", core::mem::size_of::<T>());
                 assert_eq!(ra, rb, "{what}: result");
                 if ra {
@@ -278,8 +278,8 @@ fn check_partition2<T: Gen>() {
             let mut db: Vec<T> = alloc::vec![T::default(); end1];
             let src = v.clone();
             // SAFETY: AVX2 was checked; src holds m elements, dst end1.
-            unsafe { partition2_avx2::<T>(src.as_ptr(), m, da.as_mut_ptr(), o0, o1, end1, t) };
-            partition2_scalar::<V<T>>(V::new(src.as_ptr() as *mut T, m), m, V::new(db.as_mut_ptr(), end1), o0, o1, end1, 0, t);
+            unsafe { partition2_avx2::<T, NoPoll>(src.as_ptr(), m, da.as_mut_ptr(), o0, o1, end1, t, NoPoll).unwrap() };
+            partition2_scalar::<V<T>>(V::new(src.as_ptr() as *mut T, m), m, V::new(db.as_mut_ptr(), end1), o0, o1, end1, 0, t).unwrap();
             assert_eq!(bytes(&da[o0..]), bytes(&db[o0..]), "partition2 of {m} elements of {} bytes at {o0}", core::mem::size_of::<T>());
         }
     }
@@ -320,7 +320,7 @@ fn same_scout(a: &ScoutResult, b: &ScoutResult, what: &str) {
 /// early.
 fn could_commit<T: Gen>(v: &[T]) -> bool {
     (COMMIT_BLOCK + 1..=v.len()).step_by(8).any(|i| {
-        let r = scout_scalar::<V<T>>(V::new(v.as_ptr() as *mut T, i), i, 0);
+        let r = scout_scalar::<V<T>>(V::new(v.as_ptr() as *mut T, i), i, 0).unwrap();
         r.committed || commit_now(&r, i)
     })
 }
@@ -348,9 +348,9 @@ fn check_scout<T: Gen>() {
             }
             let what = alloc::format!("scout of {n} elements of {} bytes, shape {shape}", core::mem::size_of::<T>());
             // SAFETY: AVX2 was checked; v holds n >= 1 elements.
-            let mut a = unsafe { scout_avx2::<T>(v.as_ptr(), n) };
+            let mut a = unsafe { scout_avx2::<T, NoPoll>(v.as_ptr(), n, NoPoll).unwrap() };
             a.has_mask = !a.committed; // as the caller sets it
-            let b = scout_scalar::<V<T>>(V::new(v.as_mut_ptr(), n), n, 0);
+            let b = scout_scalar::<V<T>>(V::new(v.as_mut_ptr(), n), n, 0).unwrap();
             if !a.committed && !b.committed {
                 same_scout(&a, &b, &what);
             } else if a.committed {
@@ -405,12 +405,12 @@ fn prescan_of<T: Nat>(v: &[T]) -> PrescanResult {
     unsafe {
         let (p, n) = (v.as_ptr() as *const u8, v.len());
         match T::KIND {
-            Prescan::I32 => prescan_avx2::<{ Prescan::I32.code() }>(p, n),
-            Prescan::U32 => prescan_avx2::<{ Prescan::U32.code() }>(p, n),
-            Prescan::I64 => prescan_avx2::<{ Prescan::I64.code() }>(p, n),
-            Prescan::U64 => prescan_avx2::<{ Prescan::U64.code() }>(p, n),
-            Prescan::F32 => prescan_avx2::<{ Prescan::F32.code() }>(p, n),
-            _ => prescan_avx2::<{ Prescan::F64.code() }>(p, n),
+            Prescan::I32 => prescan_avx2::<{ Prescan::I32.code() }, NoPoll>(p, n, NoPoll).unwrap(),
+            Prescan::U32 => prescan_avx2::<{ Prescan::U32.code() }, NoPoll>(p, n, NoPoll).unwrap(),
+            Prescan::I64 => prescan_avx2::<{ Prescan::I64.code() }, NoPoll>(p, n, NoPoll).unwrap(),
+            Prescan::U64 => prescan_avx2::<{ Prescan::U64.code() }, NoPoll>(p, n, NoPoll).unwrap(),
+            Prescan::F32 => prescan_avx2::<{ Prescan::F32.code() }, NoPoll>(p, n, NoPoll).unwrap(),
+            _ => prescan_avx2::<{ Prescan::F64.code() }, NoPoll>(p, n, NoPoll).unwrap(),
         }
     }
 }

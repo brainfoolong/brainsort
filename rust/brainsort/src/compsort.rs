@@ -1,5 +1,6 @@
 //! The natural-run merge in front of the comparison sort: the port of the
-//! run half of `detail/compsort.hpp`.
+//! run half of `detail/compsort.hpp`, and the comparison sort of the sorts
+//! that can be stopped.
 //!
 //! A comparator gives the radix engine nothing to work with, so `sort_by`
 //! falls back to a comparison sort. Before the standard library's stable
@@ -15,18 +16,24 @@
 //! The C++ continues with its own stable quicksort when the runs are too
 //! short; the crate hands the slice to the standard library's driftsort,
 //! which was measured faster than the port of that quicksort on every
-//! unordered input (decision 0018).
+//! unordered input (decision 0018). Driftsort cannot be stopped, so the
+//! `_until` sorts take a merge sort built from the same merges instead
+//! (`sort_until`): runs of 32 by the small sort, then the levels, every
+//! merge in stretches of the stop budget; without the buffer, an in-place
+//! merge sort of rotations (decision 0019).
 //!
 //! Elements are moved bitwise between the slots of the slice and the
 //! buffer and never dropped here: the slice owns them, and every element is
-//! in exactly one slot of the slice when the merge returns, or unwinds out
-//! of a comparator that panics (the source of the level in flight holds
-//! all of them and is copied back, as the C++ catch block does). A
-//! comparator that is not a strict weak order gets an unspecified order,
-//! every element exactly once: every merge is counted, so no answer can
-//! move a cursor past a run or take an element twice.
-use crate::api::Buf;
+//! in exactly one slot of the slice when the merge returns, stops, or
+//! unwinds out of a comparator that panics (the source of the level in
+//! flight holds all of them and is copied back, as the C++ catch block
+//! does). A comparator that is not a strict weak order gets an unspecified
+//! order, every element exactly once: every merge is counted, so no answer
+//! can move a cursor past a run or take an element twice.
+use crate::api::{Buf, SMALL_SORT, small_sort};
+use crate::stop::{Halt, Meter, NoPoll, Poll};
 use crate::view::Alloc;
+use core::cmp::Ordering;
 use core::mem::MaybeUninit;
 use core::ptr;
 
@@ -37,6 +44,11 @@ type Slot<T> = MaybeUninit<T>;
 pub(crate) const RUNS_MIN: usize = 512;
 /// From this run length on, pairs of merges are split rather than paired.
 const SPLIT_WIDTH: usize = 2048;
+/// The runs the stoppable merge sort starts from, each sorted whole.
+const BASE_RUN: usize = SMALL_SORT;
+/// The stack buffer of the standard library's stable sort: a run that fits
+/// is sorted without an allocation.
+const STD_STACK_BYTES: usize = 4096;
 
 /// The element in a slot.
 ///
@@ -56,6 +68,31 @@ unsafe fn copy<T>(src: *const Slot<T>, dst: *mut Slot<T>, n: usize) {
     // SAFETY: the caller's.
     unsafe { ptr::copy_nonoverlapping(src, dst, n) }
 }
+/// The same, in stretches of the stop budget: a pass over n elements.
+///
+/// # Safety
+/// As `copy`.
+#[inline(always)]
+unsafe fn copy_until<T, P: Poll>(src: *const Slot<T>, dst: *mut Slot<T>, n: usize, stop: P) -> Result<(), Halt> {
+    let mut i = 0;
+    while i < n {
+        let end = stop.span(i, n)?;
+        // SAFETY: the caller's; [i, end) is inside [0, n).
+        unsafe { copy(src.add(i), dst.add(i), end - i) };
+        i = end;
+    }
+    Ok(())
+}
+/// How many of `k` steps of `per` units each the stop budget allows next:
+/// at least one, all of them for a sort that cannot be stopped.
+#[inline(always)]
+fn steps<P: Poll>(stop: P, k: usize, per: usize) -> Result<usize, Halt> {
+    if !P::ACTIVE {
+        return Ok(k);
+    }
+    let units = stop.span(0, k * per)?;
+    Ok(units.div_ceil(per).clamp(1, k))
+}
 
 // ---- the merges -------------------------------------------------------------------------------
 
@@ -72,16 +109,17 @@ impl<T> Merge<T> {
     ///
     /// # Safety
     /// The cursors are inside their runs and out has room.
-    unsafe fn finish(&self) {
+    unsafe fn finish<P: Poll>(&self, stop: P) -> Result<(), Halt> {
         // SAFETY: the caller's.
         unsafe {
             if self.l != self.lend {
-                copy(self.l, self.out, self.lend.offset_from(self.l) as usize);
+                copy_until(self.l, self.out, self.lend.offset_from(self.l) as usize, stop)?;
             }
             if self.r != self.rend {
-                copy(self.r, self.out, self.rend.offset_from(self.r) as usize);
+                copy_until(self.r, self.out, self.rend.offset_from(self.r) as usize, stop)?;
             }
         }
+        Ok(())
     }
 }
 
@@ -89,12 +127,12 @@ impl<T> Merge<T> {
 /// the smaller next element (the left one on a tie), the back the larger
 /// last element (the right one on a tie), and the two chains of
 /// compare-select-load overlap in the pipeline. A stretch is as many steps
-/// as both ends can take without meeting or running a run dry; the tail is
-/// merged from the front alone.
+/// as both ends can take without meeting or running a run dry, and as the
+/// stop budget allows; the tail is merged from the front alone.
 ///
 /// # Safety
 /// The runs hold elements and out has room for both.
-unsafe fn merge_one<T, F: FnMut(&T, &T) -> bool>(m: &mut Merge<T>, less: &mut F) {
+unsafe fn merge_one<T, F: FnMut(&T, &T) -> bool, P: Poll>(m: &mut Merge<T>, less: &mut F, stop: P) -> Result<(), Halt> {
     // SAFETY: every stretch is counted so no cursor leaves its run.
     unsafe {
         let (mut l, mut r, mut le, mut re) = (m.l, m.r, m.lend, m.rend);
@@ -106,6 +144,7 @@ unsafe fn merge_one<T, F: FnMut(&T, &T) -> bool>(m: &mut Merge<T>, less: &mut F)
             if k == 0 {
                 break;
             }
+            let k = steps(stop, k, 2)?;
             for i in 0..k {
                 let t = less(el(r), el(l));
                 let u = less(el(re.sub(1)), el(le.sub(1)));
@@ -125,6 +164,7 @@ unsafe fn merge_one<T, F: FnMut(&T, &T) -> bool>(m: &mut Merge<T>, less: &mut F)
             if k == 0 {
                 break;
             }
+            let k = steps(stop, k, 1)?;
             for i in 0..k {
                 let t = less(el(r), el(l));
                 copy(if t { r } else { l }, o.add(i), 1);
@@ -134,7 +174,7 @@ unsafe fn merge_one<T, F: FnMut(&T, &T) -> bool>(m: &mut Merge<T>, less: &mut F)
             o = o.add(k);
         }
         *m = Merge { l, lend: le, r, rend: re, out: o };
-        m.finish();
+        m.finish(stop)
     }
 }
 
@@ -144,7 +184,7 @@ unsafe fn merge_one<T, F: FnMut(&T, &T) -> bool>(m: &mut Merge<T>, less: &mut F)
 ///
 /// # Safety
 /// As for merge_one, for both.
-unsafe fn merge_two<T, F: FnMut(&T, &T) -> bool>(a: &mut Merge<T>, b: &mut Merge<T>, less: &mut F) {
+unsafe fn merge_two<T, F: FnMut(&T, &T) -> bool, P: Poll>(a: &mut Merge<T>, b: &mut Merge<T>, less: &mut F, stop: P) -> Result<(), Halt> {
     // SAFETY: every stretch is counted so no cursor leaves its run.
     unsafe {
         let (mut al, mut ar, mut bl, mut br) = (a.l, a.r, b.l, b.r);
@@ -154,6 +194,7 @@ unsafe fn merge_two<T, F: FnMut(&T, &T) -> bool>(a: &mut Merge<T>, b: &mut Merge
             if k == 0 {
                 break;
             }
+            let k = steps(stop, k, 2)?;
             for i in 0..k {
                 let ta = less(el(ar), el(al));
                 let tb = less(el(br), el(bl));
@@ -173,8 +214,8 @@ unsafe fn merge_two<T, F: FnMut(&T, &T) -> bool>(a: &mut Merge<T>, b: &mut Merge
         b.l = bl;
         b.r = br;
         b.out = bo;
-        merge_one(a, less);
-        merge_one(b, less);
+        merge_one(a, less, stop)?;
+        merge_one(b, less, stop)
     }
 }
 
@@ -213,13 +254,12 @@ impl<T> Level<T> {
     ///
     /// # Safety
     /// src[lo,hi) holds elements and dst has room for them.
-    unsafe fn add<F: FnMut(&T, &T) -> bool>(&mut self, src: *const Slot<T>, dst: *mut Slot<T>, lo: usize, mid: usize, hi: usize, less: &mut F) {
+    unsafe fn add<F: FnMut(&T, &T) -> bool, P: Poll>(&mut self, src: *const Slot<T>, dst: *mut Slot<T>, lo: usize, mid: usize, hi: usize, less: &mut F, stop: P) -> Result<(), Halt> {
         // SAFETY: the caller's.
         unsafe {
             if mid == hi || !less(el(src.add(mid)), el(src.add(mid - 1))) {
                 // a lone run, or two runs already in order
-                copy(src.add(lo), dst.add(lo), hi - lo);
-                return;
+                return copy_until(src.add(lo), dst.add(lo), hi - lo, stop);
             }
             let (big_l, big_r) = (src.add(lo), src.add(mid));
             let (p, q) = (mid - lo, hi - mid);
@@ -227,31 +267,33 @@ impl<T> Level<T> {
                 let mut m = Merge { l: big_l, lend: big_l.add(p), r: big_r, rend: big_r.add(q), out: dst.add(lo) };
                 match self.pending.take() {
                     None => self.pending = Some(m),
-                    Some(mut pending) => merge_two(&mut pending, &mut m, less),
+                    Some(mut pending) => merge_two(&mut pending, &mut m, less, stop)?,
                 }
-                return;
+                return Ok(());
             }
             let k = (hi - lo) / 2;
+            stop.step((usize::BITS - (hi - lo).leading_zeros()) as usize)?; // the comparisons of the split
             let i = merge_split(big_l, p, big_r, q, k, less);
             let j = k - i;
             let mut a = Merge { l: big_l, lend: big_l.add(i), r: big_r, rend: big_r.add(j), out: dst.add(lo) };
             let mut b = Merge { l: big_l.add(i), lend: big_l.add(p), r: big_r.add(j), rend: big_r.add(q), out: dst.add(lo + k) };
-            merge_two(&mut a, &mut b, less);
+            merge_two(&mut a, &mut b, less, stop)
         }
     }
     /// # Safety
     /// As for add.
-    unsafe fn finish<F: FnMut(&T, &T) -> bool>(&mut self, less: &mut F) {
+    unsafe fn finish<F: FnMut(&T, &T) -> bool, P: Poll>(&mut self, less: &mut F, stop: P) -> Result<(), Halt> {
         if let Some(mut m) = self.pending.take() {
             // SAFETY: the caller's.
-            unsafe { merge_one(&mut m, less) }
+            unsafe { merge_one(&mut m, less, stop)? }
         }
+        Ok(())
     }
 }
 
 /// The source of the level in flight, which holds every element: copied
-/// back into the slice when it is the buffer, at the end and when a
-/// comparison unwinds.
+/// back into the slice when it is the buffer, at the end, on a stop and
+/// when a comparison unwinds.
 struct Levels<T> {
     a: *mut Slot<T>,
     src: *const Slot<T>,
@@ -273,6 +315,31 @@ pub(crate) const fn max_runs(n: usize) -> usize {
     (n >> 5) + 33
 }
 
+/// Reverses a[0,n) in place: `slice::reverse`, or for a sort that can be
+/// stopped, pairs of swaps in stretches of the stop budget (every swap
+/// keeps the slice a permutation).
+///
+/// # Safety
+/// a[0,n) holds elements.
+unsafe fn reverse_slots<T, P: Poll>(a: *mut Slot<T>, n: usize, stop: P) -> Result<(), Halt> {
+    // SAFETY: the caller's.
+    let s = unsafe { core::slice::from_raw_parts_mut(a, n) };
+    if !P::ACTIVE {
+        s.reverse();
+        return Ok(());
+    }
+    let (mut lo, mut hi) = (0usize, n);
+    while lo + 1 < hi {
+        let pairs = stop.span(0, (hi - lo) / 2)?;
+        for _ in 0..pairs {
+            hi -= 1;
+            s.swap(lo, hi);
+            lo += 1;
+        }
+    }
+    Ok(())
+}
+
 /// The boundaries of the maximal non-descending runs of a[0,n) into
 /// b[0..=r] (b[0] = 0, b[r] = n); a strictly descending run is reversed in
 /// place, which keeps equal elements in their order. Gives up, with false,
@@ -282,8 +349,9 @@ pub(crate) const fn max_runs(n: usize) -> usize {
 ///
 /// # Safety
 /// a[0,n) holds elements, n fits a u32, and b has max_runs(n) + 1 slots.
-unsafe fn find_runs<T, F: FnMut(&T, &T) -> bool>(a: *mut Slot<T>, n: usize, b: *mut u32, r: &mut usize, less: &mut F) -> bool {
+unsafe fn find_runs<T, F: FnMut(&T, &T) -> bool, P: Poll>(a: *mut Slot<T>, n: usize, b: *mut u32, r: &mut usize, less: &mut F, stop: P) -> Result<bool, Halt> {
     *r = 0;
+    let mut meter = Meter::new(stop); // one unit per comparison
     // SAFETY: every index stays below n, and the count of runs cannot pass
     // (n >> 5) + 33 before the check returns.
     unsafe {
@@ -291,15 +359,23 @@ unsafe fn find_runs<T, F: FnMut(&T, &T) -> bool>(a: *mut Slot<T>, n: usize, b: *
         let mut i = 0;
         while i < n {
             let mut j = i + 1;
+            meter.tick()?;
             if j < n && less(el(a.add(j)), el(a.add(j - 1))) {
                 // strictly descending: each element below the one before
                 j += 1;
-                while j < n && less(el(a.add(j)), el(a.add(j - 1))) {
+                while j < n && {
+                    meter.tick()?;
+                    less(el(a.add(j)), el(a.add(j - 1)))
+                } {
                     j += 1;
                 }
-                core::slice::from_raw_parts_mut(a.add(i), j - i).reverse();
+                meter.settle(); // the reversal asks the budget itself
+                reverse_slots(a.add(i), j - i, stop)?;
             } else {
-                while j < n && !less(el(a.add(j)), el(a.add(j - 1))) {
+                while j < n && {
+                    meter.tick()?;
+                    !less(el(a.add(j)), el(a.add(j - 1)))
+                } {
                     j += 1;
                 }
             }
@@ -307,11 +383,11 @@ unsafe fn find_runs<T, F: FnMut(&T, &T) -> bool>(a: *mut Slot<T>, n: usize, b: *
             *b.add(*r) = j as u32;
             i = j;
             if *r > (j >> 5) + 32 {
-                return false;
+                return Ok(false);
             }
         }
     }
-    true
+    Ok(true)
 }
 
 /// Merges the runs b[0..=r] of a[0,n) bottom-up through buf; the result is
@@ -319,7 +395,7 @@ unsafe fn find_runs<T, F: FnMut(&T, &T) -> bool>(a: *mut Slot<T>, n: usize, b: *
 ///
 /// # Safety
 /// a[0,n) holds elements, buf has n slots, b holds the r + 1 boundaries.
-unsafe fn merge_runs<T, F: FnMut(&T, &T) -> bool>(a: *mut Slot<T>, buf: *mut Slot<T>, n: usize, b: *mut u32, mut r: usize, less: &mut F) {
+unsafe fn merge_runs<T, F: FnMut(&T, &T) -> bool, P: Poll>(a: *mut Slot<T>, buf: *mut Slot<T>, n: usize, b: *mut u32, mut r: usize, less: &mut F, stop: P) -> Result<(), Halt> {
     // SAFETY: the boundaries are ascending and end at n.
     unsafe {
         let mut lv = Levels { a, src: a, n };
@@ -329,7 +405,7 @@ unsafe fn merge_runs<T, F: FnMut(&T, &T) -> bool>(a: *mut Slot<T>, buf: *mut Slo
             let mut w = 0;
             let mut k = 0;
             while k + 1 < r {
-                level.add(lv.src, dst, *b.add(k) as usize, *b.add(k + 1) as usize, *b.add(k + 2) as usize, less);
+                level.add(lv.src, dst, *b.add(k) as usize, *b.add(k + 1) as usize, *b.add(k + 2) as usize, less, stop)?;
                 *b.add(w) = *b.add(k);
                 w += 1;
                 k += 2;
@@ -337,11 +413,11 @@ unsafe fn merge_runs<T, F: FnMut(&T, &T) -> bool>(a: *mut Slot<T>, buf: *mut Slo
             if r & 1 == 1 {
                 // the last run has no partner
                 let last = *b.add(r - 1) as usize;
-                copy(lv.src.add(last), dst.add(last), n - last);
+                copy_until(lv.src.add(last), dst.add(last), n - last, stop)?;
                 *b.add(w) = last as u32;
                 w += 1;
             }
-            level.finish(less);
+            level.finish(less, stop)?;
             *b.add(w) = n as u32;
             r = w;
             let s = lv.src;
@@ -350,6 +426,7 @@ unsafe fn merge_runs<T, F: FnMut(&T, &T) -> bool>(a: *mut Slot<T>, buf: *mut Slo
         }
     }
     // the drop copies the result back if it is in the buffer
+    Ok(())
 }
 
 /// Sorts `v` by `less` if it is made of long natural runs: true, and the
@@ -359,27 +436,217 @@ unsafe fn merge_runs<T, F: FnMut(&T, &T) -> bool>(a: *mut Slot<T>, buf: *mut Slo
 /// the same stable order (strictly descending runs may have been reversed)
 /// for the comparison sort to finish.
 pub(crate) fn merge_natural_runs<T, A: Alloc, F: FnMut(&T, &T) -> bool>(v: &mut [T], less: &mut F) -> bool {
+    matches!(merge_natural_runs_with::<T, A, F, NoPoll>(v, less, NoPoll), Ok(true))
+}
+
+/// `merge_natural_runs` with a stop check: `Err(Halt::Stopped)` leaves
+/// every element in the slice, exactly once.
+pub(crate) fn merge_natural_runs_with<T, A: Alloc, F: FnMut(&T, &T) -> bool, P: Poll>(v: &mut [T], less: &mut F, stop: P) -> Result<bool, Halt> {
     let n = v.len();
     if n < RUNS_MIN || n > u32::MAX as usize {
-        return false;
+        return Ok(false);
     }
     let Ok(runs) = Buf::<u32, A>::new(max_runs(n) + 1) else {
-        return false;
+        return Ok(false);
     };
     let a = v.as_mut_ptr().cast::<Slot<T>>();
     let mut r = 0;
     // SAFETY: a holds the n elements of the slice and runs has max_runs(n)
     // + 1 slots.
-    if !unsafe { find_runs(a, n, runs.ptr(), &mut r, less) } {
-        return false;
+    if !unsafe { find_runs(a, n, runs.ptr(), &mut r, less, stop)? } {
+        return Ok(false);
     }
     let Ok(buf) = Buf::<Slot<T>, A>::new(n) else {
-        return false;
+        return Ok(false);
     };
     // SAFETY: buf has n slots; both buffers live for the merge, and every
-    // element is back in a slot of the slice when it returns or unwinds.
-    unsafe { merge_runs(a, buf.ptr(), n, runs.ptr(), r, less) };
-    true
+    // element is back in a slot of the slice when it returns, stops or
+    // unwinds.
+    unsafe { merge_runs(a, buf.ptr(), n, runs.ptr(), r, less, stop)? };
+    Ok(true)
+}
+
+// ---- the comparison sort that can be stopped ------------------------------------------------
+
+/// A base run sorted whole: one indivisible step of the stop budget,
+/// started only when the budget has units left and charged the comparisons
+/// it made. The standard library's sort, whose small sorts are networks of
+/// comparisons, while the run fits its stack buffer (so it allocates
+/// nothing); the crate's small sort otherwise and without memory.
+fn base_run<T, F: FnMut(&T, &T) -> Ordering, P: Poll>(run: &mut [T], cmp: &mut F, stop: P, no_memory: bool) -> Result<(), Halt> {
+    stop.step(0)?;
+    let mut calls = 0usize;
+    if !no_memory && core::mem::size_of_val(run) <= STD_STACK_BYTES {
+        run.sort_by(|a, b| {
+            calls += 1;
+            cmp(a, b)
+        });
+    } else {
+        small_sort(run, |a, b| {
+            calls += 1;
+            cmp(a, b) == Ordering::Less
+        });
+    }
+    stop.step(calls + run.len())
+}
+
+/// The stable comparison sort of the `_until` sorts, in place of the
+/// standard library's (which cannot be stopped): natural runs merged as
+/// `sort_by` merges them, otherwise runs of `BASE_RUN` elements sorted
+/// whole, merged bottom-up through a buffer of n slots with the same
+/// merges; without the buffer, `sort_in_place`. Every pass and merge asks
+/// the stop between stretches; on a stop or a panic the slice holds every
+/// element exactly once.
+pub(crate) fn sort_until<T, A: Alloc, F: FnMut(&T, &T) -> Ordering, P: Poll>(v: &mut [T], cmp: &mut F, stop: P) -> Result<(), Halt> {
+    let n = v.len();
+    let less = &mut |a: &T, b: &T| cmp(a, b) == Ordering::Less;
+    if n <= BASE_RUN {
+        small_sort(v, &mut *less);
+        return Ok(());
+    }
+    if merge_natural_runs_with::<T, A, _, P>(v, less, stop)? {
+        return Ok(());
+    }
+    let Ok(buf) = Buf::<Slot<T>, A>::new(n) else {
+        return sort_in_place(v, cmp, stop);
+    };
+    for run in v.chunks_mut(BASE_RUN) {
+        base_run(run, cmp, stop, false)?;
+    }
+    let less = &mut |a: &T, b: &T| cmp(a, b) == Ordering::Less;
+    let a = v.as_mut_ptr().cast::<Slot<T>>();
+    // SAFETY: a holds the n elements of the slice, buf has n slots; every
+    // element is back in a slot of the slice when the levels return, stop
+    // or unwind (the Levels guard).
+    unsafe {
+        let mut lv = Levels { a, src: a, n };
+        let mut dst = buf.ptr();
+        let mut w = BASE_RUN;
+        while w < n {
+            let mut level = Level::new();
+            let mut lo = 0;
+            while lo < n {
+                let mid = (lo + w).min(n);
+                let hi = (lo + 2 * w).min(n);
+                level.add(lv.src, dst, lo, mid, hi, less, stop)?;
+                lo = hi;
+            }
+            level.finish(less, stop)?;
+            let s = lv.src;
+            lv.src = dst;
+            dst = s.cast_mut();
+            w *= 2;
+        }
+    }
+    Ok(())
+}
+
+/// The stable merge sort without a buffer: runs of `BASE_RUN` by the small
+/// sort, merged bottom-up by symmetric merging (Kim and Kutzner's SymMerge,
+/// as Go's `sort.Stable` has it): a binary search splits the two runs, a
+/// rotation swaps the middle parts, and the two halves are merged the same
+/// way. O(n log² n) comparisons and swaps, no memory, and safe code over
+/// swaps only, so the slice is a permutation of its input at every point.
+fn sort_in_place<T, F: FnMut(&T, &T) -> Ordering, P: Poll>(v: &mut [T], cmp: &mut F, stop: P) -> Result<(), Halt> {
+    let n = v.len();
+    for run in v.chunks_mut(BASE_RUN) {
+        base_run(run, cmp, stop, true)?;
+    }
+    let less = &mut |a: &T, b: &T| cmp(a, b) == Ordering::Less;
+    let mut meter = Meter::new(stop);
+    let mut w = BASE_RUN;
+    while w < n {
+        let mut lo = 0;
+        while lo + w < n {
+            let hi = (lo + 2 * w).min(n);
+            sym_merge(v, lo, lo + w, hi, less, &mut meter)?;
+            lo = hi;
+        }
+        w *= 2;
+    }
+    Ok(())
+}
+
+/// Merges the sorted v[a,m) and v[m,b) in place. A comparison or a swap is
+/// a unit of the stop budget.
+fn sym_merge<T, F: FnMut(&T, &T) -> bool, P: Poll>(v: &mut [T], a: usize, m: usize, b: usize, less: &mut F, meter: &mut Meter<P>) -> Result<(), Halt> {
+    if m - a == 1 {
+        // v[a] goes before the first element of v[m,b) not below it
+        let (mut i, mut j) = (m, b);
+        while i < j {
+            let h = i + (j - i) / 2;
+            meter.tick()?;
+            if less(&v[h], &v[a]) {
+                i = h + 1;
+            } else {
+                j = h;
+            }
+        }
+        for k in a..i - 1 {
+            meter.tick()?;
+            v.swap(k, k + 1);
+        }
+        return Ok(());
+    }
+    if b - m == 1 {
+        // v[m] goes before the first element of v[a,m) above it
+        let (mut i, mut j) = (a, m);
+        while i < j {
+            let h = i + (j - i) / 2;
+            meter.tick()?;
+            if !less(&v[m], &v[h]) {
+                i = h + 1;
+            } else {
+                j = h;
+            }
+        }
+        let mut k = m;
+        while k > i {
+            meter.tick()?;
+            v.swap(k, k - 1);
+            k -= 1;
+        }
+        return Ok(());
+    }
+    let mid = a + (b - a) / 2;
+    let n = mid + m;
+    let (mut start, mut r) = if m > mid { (n - b, mid) } else { (a, m) };
+    let p = n - 1;
+    while start < r {
+        let c = start + (r - start) / 2;
+        meter.tick()?;
+        if !less(&v[p - c], &v[c]) {
+            start = c + 1;
+        } else {
+            r = c;
+        }
+    }
+    let end = n - start;
+    if start < m && m < end {
+        // rotate v[start,end) so that v[m,end) comes first: three reversals
+        reverse_metered(&mut v[start..m], meter)?;
+        reverse_metered(&mut v[m..end], meter)?;
+        reverse_metered(&mut v[start..end], meter)?;
+    }
+    if a < start && start < mid {
+        sym_merge(v, a, start, mid, less, meter)?;
+    }
+    if mid < end && end < b {
+        sym_merge(v, mid, end, b, less, meter)?;
+    }
+    Ok(())
+}
+
+/// Reverses a slice by swaps, a swap per unit of the stop budget.
+fn reverse_metered<T, P: Poll>(s: &mut [T], meter: &mut Meter<P>) -> Result<(), Halt> {
+    let (mut lo, mut hi) = (0usize, s.len());
+    while lo + 1 < hi {
+        meter.tick()?;
+        hi -= 1;
+        s.swap(lo, hi);
+        lo += 1;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use crate::algorithm::displaced::sort_displaced;
 use crate::algorithm::{Scratch, brainsort_impl};
 use crate::key::{Key, Prescan};
 use crate::record::{CompRec, Key32, Key64, KeyElem, Rec32, Rec64, Record, StrRec, radix64_of};
+use crate::stop::{Halt, Meter, NoPoll, Poll};
 use crate::view::{Alloc, AllocError, Arr, Elem, NoHooks, SimdKind, View, alloc_array, free_array};
 use core::cmp::Ordering;
 use core::marker::PhantomData;
@@ -244,10 +245,29 @@ impl Indices for *mut u32 {
 }
 
 /// Applies the permutation the sorted indices describe: out[i] = in[ix[i]].
-/// In place, following cycles, with bitwise moves; works for any type.
-fn permute_cycles<T, I: Indices>(v: &mut [T], ix: I, n: usize) {
+/// In place, following cycles, with bitwise moves; works for any type. An
+/// index looked at or an element moved is a unit of the stop budget; a stop
+/// inside a cycle closes it with the element in hand, so the slice is a
+/// permutation of its input whenever this returns.
+fn permute_cycles<T, I: Indices, P: Poll>(v: &mut [T], ix: I, n: usize, stop: P) -> Result<(), Halt> {
+    /// The element taken out of the cycle's first slot, written into the
+    /// cycle's current hole when the walk ends, stops or unwinds.
+    struct Hole<T> {
+        tmp: core::mem::ManuallyDrop<T>,
+        dst: *mut T,
+    }
+    impl<T> Drop for Hole<T> {
+        #[inline(always)]
+        fn drop(&mut self) {
+            // SAFETY: dst is the hole: its element was moved out, either into
+            // tmp or into the hole before it.
+            unsafe { ptr::copy_nonoverlapping(&*self.tmp as *const T, self.dst, 1) };
+        }
+    }
     let first = v.as_mut_ptr();
+    let mut meter = Meter::new(stop);
     for i in 0..n {
+        meter.tick()?;
         // SAFETY (whole loop): every index is below n; each element is read
         // once and written once per cycle, so no element is duplicated or
         // lost even though the moves are bitwise.
@@ -255,36 +275,57 @@ fn permute_cycles<T, I: Indices>(v: &mut [T], ix: I, n: usize) {
             if ix.index(i) as usize == i {
                 continue;
             }
-            let tmp = ptr::read(first.add(i));
+            let mut hole = Hole { tmp: core::mem::ManuallyDrop::new(ptr::read(first.add(i))), dst: first.add(i) };
             let mut j = i;
             loop {
+                meter.tick()?;
                 let k = ix.index(j) as usize;
                 ix.set_index(j, j as u32);
                 if k == i {
-                    ptr::write(first.add(j), tmp);
-                    break;
+                    break; // the hole at j takes the element in hand
                 }
                 ptr::copy_nonoverlapping(first.add(k), first.add(j), 1);
                 j = k;
+                hole.dst = first.add(j);
             }
+            drop(hole);
         }
     }
+    Ok(())
+}
+/// The permutation of `v` by an index array, for the tests of the stop
+/// budget (`__internals`): `out[i] = in[ix[i]]`; `ix` is overwritten.
+#[cfg(feature = "__internals")]
+pub fn permute_by<T, A: Alloc, P: Poll>(v: &mut [T], ix: &mut [u32], sparse: bool, stop: P) -> Result<(), Halt> {
+    assert_eq!(v.len(), ix.len());
+    let mut seen = alloc::vec![false; ix.len()];
+    for &i in ix.iter() {
+        assert!(!core::mem::replace(&mut seen[i as usize], true), "not a permutation");
+    }
+    permute::<T, *mut u32, A, P>(v, ix.as_mut_ptr(), v.len(), sparse, stop)
 }
 /// The same through a gather buffer: sequential writes and independent
 /// loads. Falls back to the cycle walk if the buffer cannot be allocated.
 /// When the input was nearly sorted (`sparse`), most elements are already
 /// in their final place and the cycle walk moves only the others, so it is
-/// taken if at most an eighth are out of place.
-fn permute<T, I: Indices, A: Alloc>(v: &mut [T], ix: I, n: usize, sparse: bool) {
+/// taken if at most an eighth are out of place. The gather asks the stop
+/// between stretches and leaves the slice untouched when it stops; the copy
+/// back into the slice that follows it is the commit and is not
+/// interrupted.
+fn permute<T, I: Indices, A: Alloc, P: Poll>(v: &mut [T], ix: I, n: usize, sparse: bool, stop: P) -> Result<(), Halt> {
     if sparse {
         let mut moved = 0usize;
-        for i in 0..n {
-            // SAFETY: i < n indices.
-            moved += (unsafe { ix.index(i) } as usize != i) as usize;
+        let mut i0 = 0;
+        while i0 < n {
+            let end = stop.span(i0, n)?;
+            for i in i0..end {
+                // SAFETY: i < n indices.
+                moved += (unsafe { ix.index(i) } as usize != i) as usize;
+            }
+            i0 = end;
         }
         if moved <= n / 8 {
-            permute_cycles(v, ix, n);
-            return;
+            return permute_cycles(v, ix, n, stop);
         }
     }
     if core::mem::size_of::<T>() > 0 {
@@ -293,17 +334,23 @@ fn permute<T, I: Indices, A: Alloc>(v: &mut [T], ix: I, n: usize, sparse: bool) 
             let first = v.as_mut_ptr();
             // SAFETY: t has n slots; every index is below n and the indices
             // are a permutation, so each element is copied out once and back
-            // once.
+            // once. A stop during the gather drops the copies in t as raw
+            // memory: the slice still owns every element.
             unsafe {
-                for i in 0..n {
-                    ptr::copy_nonoverlapping(first.add(ix.index(i) as usize), t.add(i), 1);
+                let mut i0 = 0;
+                while i0 < n {
+                    let end = stop.span(i0, n)?;
+                    for i in i0..end {
+                        ptr::copy_nonoverlapping(first.add(ix.index(i) as usize), t.add(i), 1);
+                    }
+                    i0 = end;
                 }
                 ptr::copy_nonoverlapping(t, first, n);
             }
-            return;
+            return Ok(());
         }
     }
-    permute_cycles(v, ix, n);
+    permute_cycles(v, ix, n, stop)
 }
 
 // ---- the prescan --------------------------------------------------------------------------------
@@ -352,16 +399,21 @@ fn classify(r: &mut PrescanResult, n: usize, desc: usize, asc: usize) {
 }
 
 /// Whether the pairs before `upto` hold an ascent.
-fn prefix_ascent<T, P: Proj<T>>(v: &[T], upto: usize, proj: &mut P) -> bool {
+fn prefix_ascent<T, P: Proj<T>, S: Poll>(v: &[T], upto: usize, proj: &mut P, stop: S) -> Result<bool, Halt> {
     let mut prev = proj.hold(&v[0]);
-    for i in 1..upto {
-        let cur = proj.hold(&v[i]);
-        if prev.cmp_key(&cur) == Ordering::Less {
-            return true;
+    let mut i0 = 1;
+    while i0 < upto {
+        let end = stop.span(i0, upto)?;
+        for i in i0..end {
+            let cur = proj.hold(&v[i]);
+            if prev.cmp_key(&cur) == Ordering::Less {
+                return Ok(true);
+            }
+            prev = cur;
         }
-        prev = cur;
+        i0 = end;
     }
-    false
+    Ok(false)
 }
 /// One pass over the keys in three phases: the longest non-descending
 /// prefix costs one compare and one branch per pair, so does the
@@ -371,7 +423,8 @@ fn prefix_ascent<T, P: Proj<T>>(v: &[T], upto: usize, proj: &mut P) -> bool {
 /// decision is the one a plain count would make. The pass stops as soon as
 /// the counts prove the input unordered (a few hundred elements into random
 /// input), so an expensive key function is called few times on such input.
-fn prescan<T, P: Proj<T>>(v: &[T], proj: &mut P) -> PrescanResult {
+/// A key read is a unit of the stop budget.
+fn prescan<T, P: Proj<T>, S: Poll>(v: &[T], proj: &mut P, stop: S) -> Result<PrescanResult, Halt> {
     let n = v.len();
     #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
     {
@@ -382,12 +435,12 @@ fn prescan<T, P: Proj<T>>(v: &[T], proj: &mut P) -> PrescanResult {
             use crate::simd::x86::prescan_avx2;
             return unsafe {
                 match <P::K as Key>::PRESCAN {
-                    Prescan::I32 => prescan_avx2::<{ Prescan::I32.code() }>(p, n),
-                    Prescan::U32 => prescan_avx2::<{ Prescan::U32.code() }>(p, n),
-                    Prescan::I64 => prescan_avx2::<{ Prescan::I64.code() }>(p, n),
-                    Prescan::U64 => prescan_avx2::<{ Prescan::U64.code() }>(p, n),
-                    Prescan::F32 => prescan_avx2::<{ Prescan::F32.code() }>(p, n),
-                    Prescan::F64 => prescan_avx2::<{ Prescan::F64.code() }>(p, n),
+                    Prescan::I32 => prescan_avx2::<{ Prescan::I32.code() }, S>(p, n, stop),
+                    Prescan::U32 => prescan_avx2::<{ Prescan::U32.code() }, S>(p, n, stop),
+                    Prescan::I64 => prescan_avx2::<{ Prescan::I64.code() }, S>(p, n, stop),
+                    Prescan::U64 => prescan_avx2::<{ Prescan::U64.code() }, S>(p, n, stop),
+                    Prescan::F32 => prescan_avx2::<{ Prescan::F32.code() }, S>(p, n, stop),
+                    Prescan::F64 => prescan_avx2::<{ Prescan::F64.code() }, S>(p, n, stop),
                     Prescan::None => unreachable!(),
                 }
             };
@@ -396,7 +449,11 @@ fn prescan<T, P: Proj<T>>(v: &[T], proj: &mut P) -> PrescanResult {
     let mut r = PrescanResult::default();
     let mut prev = proj.hold(&v[0]);
     let mut i = 1;
+    let mut paid = 0usize; // the elements the stop budget has covered
     while i < n {
+        if S::ACTIVE && i >= paid {
+            paid = stop.span(i, n)?;
+        }
         let cur = proj.hold(&v[i]);
         let c = prev.cmp_key(&cur);
         prev = cur;
@@ -407,11 +464,23 @@ fn prescan<T, P: Proj<T>>(v: &[T], proj: &mut P) -> PrescanResult {
     }
     if i == n {
         r.shape = Shape::Sorted;
-        return r;
+        return Ok(r);
     }
     let (mut desc, mut j) = (1usize, i + 1);
     let mut prefix: Option<bool> = None; // whether the prefix has an ascent, once asked
+    // The prefix pass asks the budget itself: what this pass took ahead is
+    // given back first.
+    let prefix_ascent_now = |proj: &mut P, paid: &mut usize, j: usize| -> Result<bool, Halt> {
+        if S::ACTIVE && *paid > j {
+            stop.refund(*paid - j);
+            *paid = j;
+        }
+        prefix_ascent(v, i, proj, stop)
+    };
     while j < n {
+        if S::ACTIVE && j >= paid {
+            paid = stop.span(j, n)?;
+        }
         let cur = proj.hold(&v[j]);
         let c = prev.cmp_key(&cur);
         prev = cur;
@@ -422,58 +491,99 @@ fn prescan<T, P: Proj<T>>(v: &[T], proj: &mut P) -> PrescanResult {
         // Unordered for certain: the displaced-element route gives up once
         // the displaced elements exceed scanned/8 + 64, and every descent
         // displaces at least one element.
-        if j & (PRESCAN_BLOCK - 1) == 0 && desc > (j >> 3) + 64 && *prefix.get_or_insert_with(|| prefix_ascent(v, i, proj)) {
-            return r;
+        if j & (PRESCAN_BLOCK - 1) == 0 && desc > (j >> 3) + 64 {
+            let has = match prefix {
+                Some(h) => h,
+                None => *prefix.insert(prefix_ascent_now(proj, &mut paid, j + 1)?),
+            };
+            if has {
+                return Ok(r);
+            }
         }
         j += 1;
     }
     if j == n {
-        let asc = prefix.unwrap_or_else(|| prefix_ascent(v, i, proj)) as usize;
+        let asc = match prefix {
+            Some(h) => h,
+            None => prefix_ascent_now(proj, &mut paid, n)?,
+        } as usize;
         classify(&mut r, n, desc, asc);
-        return r;
+        return Ok(r);
     }
     let mut asc = 1usize;
     j += 1;
     while j < n {
+        if S::ACTIVE && j >= paid {
+            paid = stop.span(j, n)?;
+        }
         let cur = proj.hold(&v[j]);
         let c = prev.cmp_key(&cur);
         prev = cur;
         desc += (c == Ordering::Greater) as usize;
         asc += (c == Ordering::Less) as usize;
         if j & (PRESCAN_BLOCK - 1) == 0 && desc > (j >> 3) + 64 {
-            return r;
+            return Ok(r);
         }
         j += 1;
     }
     classify(&mut r, n, desc, asc);
-    r
+    Ok(r)
 }
 /// Whether the pairs before `upto` hold an ascent, by the comparator.
-fn prefix_ascent_cmp<T, F: FnMut(&T, &T) -> Ordering>(v: &[T], upto: usize, cmp: &mut F) -> bool {
-    (1..upto).any(|i| cmp(&v[i - 1], &v[i]) == Ordering::Less)
+fn prefix_ascent_cmp<T, F: FnMut(&T, &T) -> Ordering, S: Poll>(v: &[T], upto: usize, cmp: &mut F, stop: S) -> Result<bool, Halt> {
+    let mut i = 1;
+    while i < upto {
+        let end = stop.span(i, upto)?;
+        if (i..end).any(|i| cmp(&v[i - 1], &v[i]) == Ordering::Less) {
+            return Ok(true);
+        }
+        i = end;
+    }
+    Ok(false)
 }
 /// The prescan of the comparator sort: the non-descending prefix and the
 /// strictly descending run after the first descent cost one call and one
 /// branch per pair; ties and the pairs after the first ascent are counted.
 /// The bail-out a plain count would have taken inside the run is replayed
-/// after it, so every decision is the count's.
-pub(crate) fn prescan_cmp<T, F: FnMut(&T, &T) -> Ordering>(v: &[T], cmp: &mut F) -> PrescanResult {
+/// after it, so every decision is the count's. A comparator call is a unit
+/// of the stop budget.
+pub(crate) fn prescan_cmp<T, F: FnMut(&T, &T) -> Ordering, S: Poll>(v: &[T], cmp: &mut F, stop: S) -> Result<PrescanResult, Halt> {
     let n = v.len();
     let mut r = PrescanResult::default();
-    let i = 1 + v.iter().zip(&v[1..]).take_while(|(p, c)| cmp(p, c) != Ordering::Greater).count();
+    // The non-descending prefix, in stretches: [i, end) are the elements
+    // compared with their predecessors in one stretch.
+    let mut i = 1;
+    loop {
+        let end = stop.span(i, n)?;
+        i += v[i - 1..end - 1].iter().zip(&v[i..end]).take_while(|(p, c)| cmp(p, c) != Ordering::Greater).count();
+        if i < end || end == n {
+            break;
+        }
+    }
     if i == n {
         r.shape = Shape::Sorted;
-        return r;
+        return Ok(r);
     }
     let mut prefix: Option<bool> = None; // whether the prefix has an ascent, once asked
     // Asked the other way round, so that a comparator built from two `less`
     // calls answers a descent with one.
-    let mut j = i + 1 + v[i..].iter().zip(&v[i + 1..]).take_while(|(p, c)| cmp(c, p) == Ordering::Less).count();
+    let mut j = i + 1;
+    while j < n {
+        let end = stop.span(j, n)?;
+        j += v[j - 1..end - 1].iter().zip(&v[j..end]).take_while(|(p, c)| cmp(c, p) == Ordering::Less).count();
+        if j < end {
+            break;
+        }
+    }
     let mut b = (i + PRESCAN_BLOCK) & !(PRESCAN_BLOCK - 1);
     while b < j {
         if b - i + 1 > (b >> 3) + 64 {
-            if *prefix.get_or_insert_with(|| prefix_ascent_cmp(v, i, cmp)) {
-                return r;
+            let has = match prefix {
+                Some(h) => h,
+                None => *prefix.insert(prefix_ascent_cmp(v, i, cmp, stop)?),
+            };
+            if has {
+                return Ok(r);
             }
             break;
         }
@@ -481,61 +591,111 @@ pub(crate) fn prescan_cmp<T, F: FnMut(&T, &T) -> Ordering>(v: &[T], cmp: &mut F)
     }
     let mut desc = j - i;
     if j == n {
-        let asc = prefix.unwrap_or_else(|| prefix_ascent_cmp(v, i, cmp)) as usize;
+        let asc = match prefix {
+            Some(h) => h,
+            None => prefix_ascent_cmp(v, i, cmp, stop)?,
+        } as usize;
         classify(&mut r, n, desc, asc);
-        return r;
+        return Ok(r);
     }
+    let mut paid = 0usize; // the elements the stop budget has covered
     while j < n {
+        if S::ACTIVE && j >= paid {
+            paid = stop.span(j, n)?;
+        }
         let c = cmp(&v[j], &v[j - 1]);
         if c == Ordering::Greater {
             break;
         }
         desc += (c == Ordering::Less) as usize;
-        if j & (PRESCAN_BLOCK - 1) == 0 && desc > (j >> 3) + 64 && *prefix.get_or_insert_with(|| prefix_ascent_cmp(v, i, cmp)) {
-            return r;
+        if j & (PRESCAN_BLOCK - 1) == 0 && desc > (j >> 3) + 64 {
+            let has = match prefix {
+                Some(h) => h,
+                None => {
+                    if S::ACTIVE && paid > j + 1 {
+                        stop.refund(paid - j - 1); // the prefix pass asks the budget itself
+                        paid = j + 1;
+                    }
+                    *prefix.insert(prefix_ascent_cmp(v, i, cmp, stop)?)
+                }
+            };
+            if has {
+                return Ok(r);
+            }
         }
         j += 1;
     }
     if j == n {
-        let asc = prefix.unwrap_or_else(|| prefix_ascent_cmp(v, i, cmp)) as usize;
+        let asc = match prefix {
+            Some(h) => h,
+            None => prefix_ascent_cmp(v, i, cmp, stop)?,
+        } as usize;
         classify(&mut r, n, desc, asc);
-        return r;
+        return Ok(r);
     }
     let mut asc = 1usize;
     j += 1;
     while j < n {
+        if S::ACTIVE && j >= paid {
+            paid = stop.span(j, n)?;
+        }
         let c = cmp(&v[j - 1], &v[j]);
         desc += (c == Ordering::Greater) as usize;
         asc += (c == Ordering::Less) as usize;
         if j & (PRESCAN_BLOCK - 1) == 0 && desc > (j >> 3) + 64 {
-            return r;
+            return Ok(r);
         }
         j += 1;
     }
     classify(&mut r, n, desc, asc);
-    r
+    Ok(r)
 }
 
 /// Reverses a non-increasing range in place with each group of equal keys
 /// put back into input order, so the result is stable. Strictly decreasing
-/// input (every pair a descent) has no groups.
-pub(crate) fn reverse_stable<T>(v: &mut [T], s: &PrescanResult, mut eq: impl FnMut(&T, &T) -> bool) {
+/// input (every pair a descent) has no groups. A swap or an `eq` call is a
+/// unit of the stop budget; the slice is a permutation at every point.
+pub(crate) fn reverse_stable<T, S: Poll>(v: &mut [T], s: &PrescanResult, mut eq: impl FnMut(&T, &T) -> bool, stop: S) -> Result<(), Halt> {
     let n = v.len();
-    v.reverse();
+    reverse_until(v, stop)?;
     if s.descents == n - 1 {
-        return;
+        return Ok(());
     }
+    let mut meter = Meter::new(stop);
     let mut i = 0;
     while i < n {
         let mut j = i + 1;
-        while j < n && eq(&v[i], &v[j]) {
+        while j < n && {
+            meter.tick()?;
+            eq(&v[i], &v[j])
+        } {
             j += 1;
         }
         if j - i > 1 {
-            v[i..j].reverse();
+            meter.settle(); // the reversal asks the budget itself
+            reverse_until(&mut v[i..j], stop)?;
         }
         i = j;
     }
+    Ok(())
+}
+/// `slice::reverse`, or for a sort that can be stopped, pairs of swaps in
+/// stretches of the stop budget.
+pub(crate) fn reverse_until<T, S: Poll>(v: &mut [T], stop: S) -> Result<(), Halt> {
+    if !S::ACTIVE {
+        v.reverse();
+        return Ok(());
+    }
+    let (mut lo, mut hi) = (0usize, v.len());
+    while lo + 1 < hi {
+        let pairs = stop.span(0, (hi - lo) / 2)?;
+        for _ in 0..pairs {
+            hi -= 1;
+            v.swap(lo, hi);
+            lo += 1;
+        }
+    }
+    Ok(())
 }
 
 // ---- the small sort ------------------------------------------------------------------------------
@@ -581,40 +741,56 @@ pub(crate) fn small_sort<T>(v: &mut [T], mut less: impl FnMut(&T, &T) -> bool) {
 
 /// Sorts `v` by the projection through records of type R. Returns
 /// Ok(false), with the slice untouched, if the keys could not be
-/// represented.
-fn sort_records_as<T, P: Proj<T>, A: Alloc, R: Record>(v: &mut [T], proj: &mut P, sparse: bool) -> Result<bool, AllocError> {
+/// represented. Every pass asks the stop between stretches (a key read is a
+/// unit of the budget); the slice is untouched until the permutation.
+fn sort_records_as<T, P: Proj<T>, A: Alloc, R: Record, S: Poll>(v: &mut [T], proj: &mut P, sparse: bool, stop: S) -> Result<bool, Halt> {
     let n = v.len();
     let materialise = P::OWNED && <P::K as Key>::SHAPE.has_bytes(); // keys are temporaries that own their bytes
     let recs = Buf::<R, A>::new(n)?;
     let rec = recs.ptr();
-    let mut scratch = Scratch::<View<R, NoHooks, A>>::new(); // the sorted records may end up in its buffer
+    let mut scratch = Scratch::<View<R, NoHooks, A, S>>::new(); // the sorted records may end up in its buffer
     let mut keys: Option<KeyBuf<P::Owned, A>> = None; // lives until the elements are permuted
     if materialise {
         let mut kb = KeyBuf::<P::Owned, A>::new(n)?;
-        for t in v.iter() {
-            kb.push(proj.owned(t));
+        let mut i0 = 0;
+        while i0 < n {
+            let end = stop.span(i0, n)?;
+            for t in &v[i0..end] {
+                kb.push(proj.owned(t));
+            }
+            i0 = end;
         }
         let kb = keys.insert(kb);
-        for i in 0..n {
-            match R::build(P::as_key(kb.get(i)), i as u32) {
-                // SAFETY: i < n records.
-                Some(r) => unsafe { ptr::write(rec.add(i), r) },
-                None => return Ok(false),
+        let mut i0 = 0;
+        while i0 < n {
+            let end = stop.span(i0, n)?;
+            for i in i0..end {
+                match R::build(P::as_key(kb.get(i)), i as u32) {
+                    // SAFETY: i < n records.
+                    Some(r) => unsafe { ptr::write(rec.add(i), r) },
+                    None => return Ok(false),
+                }
             }
+            i0 = end;
         }
     } else {
-        for (i, t) in v.iter().enumerate() {
-            let k = proj.hold(t);
-            match R::build(&*k, i as u32) {
-                // SAFETY: i < n records.
-                Some(r) => unsafe { ptr::write(rec.add(i), r) },
-                None => return Ok(false),
+        let mut i0 = 0;
+        while i0 < n {
+            let end = stop.span(i0, n)?;
+            for (i, t) in v[i0..end].iter().enumerate() {
+                let k = proj.hold(t);
+                match R::build(&*k, (i0 + i) as u32) {
+                    // SAFETY: i0 + i < n records.
+                    Some(r) => unsafe { ptr::write(rec.add(i0 + i), r) },
+                    None => return Ok(false),
+                }
             }
+            i0 = end;
         }
     }
-    let in_src = brainsort_impl(View::<R, NoHooks, A>::new(rec, n), &mut scratch, true, 0)?;
+    let in_src = brainsort_impl(View::<R, NoHooks, A, S>::with_stop(rec, n, stop), &mut scratch, true, 0)?;
     let rec: *mut R = if in_src { rec } else { scratch.buffer().expect("the result is in the scratch buffer") };
-    permute::<T, *mut R, A>(v, rec, n, sparse);
+    permute::<T, *mut R, A, S>(v, rec, n, sparse, stop)?;
     drop(keys);
     Ok(true)
 }
@@ -648,41 +824,53 @@ unsafe fn float_zero<T, P: Proj<T>>(t: &T) -> (bool, bool) {
 /// are sorted as `KE` (4 or 8 bytes per element, no index) and written back
 /// from their radix form. The two zeros of an `f32` or `f64` share a key
 /// and the sort keeps them in input order, so the negative ones are put
-/// back by their rank among the zeros.
-fn sort_keys_only<T, P: Proj<T>, A: Alloc, KE: KeyElem>(v: &mut [T], proj: &mut P) -> Result<(), AllocError> {
+/// back by their rank among the zeros. The passes ask the stop between
+/// stretches; the slice is untouched until the keys are written back, which
+/// is the commit and is not interrupted.
+fn sort_keys_only<T, P: Proj<T>, A: Alloc, KE: KeyElem, S: Poll>(v: &mut [T], proj: &mut P, stop: S) -> Result<(), Halt> {
     let n = v.len();
     let flt = matches!(<P::K as Key>::PRESCAN, Prescan::F32 | Prescan::F64);
     let keys = Buf::<KE, A>::new(n)?;
     let k = keys.ptr();
-    let mut scratch = Scratch::<View<KE, NoHooks, A>>::new(); // the sorted keys may end up in its buffer
+    let mut scratch = Scratch::<View<KE, NoHooks, A, S>>::new(); // the sorted keys may end up in its buffer
     let mut neg_zeros = 0usize;
-    for (i, t) in v.iter().enumerate() {
-        let key = proj.hold(t);
-        // SAFETY: i < n keys.
-        unsafe { ptr::write(k.add(i), KE::from_radix(radix64_of(&*key))) };
-        if flt {
-            // SAFETY: PRESCAN is F32 or F64 only for the key types f32 and f64, and IDENTITY makes T that type.
-            neg_zeros += unsafe { float_zero::<T, P>(t) }.1 as usize;
+    let mut i0 = 0;
+    while i0 < n {
+        let end = stop.span(i0, n)?;
+        for (i, t) in v[i0..end].iter().enumerate() {
+            let key = proj.hold(t);
+            // SAFETY: i0 + i < n keys.
+            unsafe { ptr::write(k.add(i0 + i), KE::from_radix(radix64_of(&*key))) };
+            if flt {
+                // SAFETY: PRESCAN is F32 or F64 only for the key types f32 and f64, and IDENTITY makes T that type.
+                neg_zeros += unsafe { float_zero::<T, P>(t) }.1 as usize;
+            }
         }
+        i0 = end;
     }
     let mut ranks: Option<Buf<u32, A>> = None; // of the negative zeros among the zeros, in input order
     if neg_zeros > 0 {
         let r = ranks.insert(Buf::<u32, A>::new(neg_zeros)?).ptr();
         let (mut z, mut j) = (0usize, 0usize);
-        for t in v.iter() {
-            // SAFETY: as above.
-            let (zero, negative) = unsafe { float_zero::<T, P>(t) };
-            if zero {
-                if negative {
-                    // SAFETY: j < neg_zeros, the number of negative zeros counted above.
-                    unsafe { ptr::write(r.add(j), z as u32) };
-                    j += 1;
+        let mut i0 = 0;
+        while i0 < n {
+            let end = stop.span(i0, n)?;
+            for t in &v[i0..end] {
+                // SAFETY: as above.
+                let (zero, negative) = unsafe { float_zero::<T, P>(t) };
+                if zero {
+                    if negative {
+                        // SAFETY: j < neg_zeros, the number of negative zeros counted above.
+                        unsafe { ptr::write(r.add(j), z as u32) };
+                        j += 1;
+                    }
+                    z += 1;
                 }
-                z += 1;
             }
+            i0 = end;
         }
     }
-    let in_src = brainsort_impl(View::<KE, NoHooks, A>::new(k, n), &mut scratch, true, 0)?;
+    let in_src = brainsort_impl(View::<KE, NoHooks, A, S>::with_stop(k, n, stop), &mut scratch, true, 0)?;
     let k: *const KE = if in_src { k } else { scratch.buffer().expect("the result is in the scratch buffer") };
     let first = v.as_mut_ptr() as *mut P::Owned;
     for i in 0..n {
@@ -717,23 +905,23 @@ fn sort_keys_only<T, P: Proj<T>, A: Alloc, KE: KeyElem>(v: &mut [T], proj: &mut 
     Ok(())
 }
 
-fn sort_records<T, P: Proj<T>, A: Alloc>(v: &mut [T], proj: &mut P, sparse: bool) -> Result<bool, AllocError> {
+fn sort_records<T, P: Proj<T>, A: Alloc, S: Poll>(v: &mut [T], proj: &mut P, sparse: bool, stop: S) -> Result<bool, Halt> {
     let s = <P::K as Key>::SHAPE;
     let keys_only = P::IDENTITY && (<P::K as Key>::EXACT_FIXED || matches!(<P::K as Key>::PRESCAN, Prescan::F32 | Prescan::F64));
     if s.all_fixed() && s.total_bits() <= 32 && keys_only {
-        sort_keys_only::<T, P, A, Key32>(v, proj).map(|()| true)
+        sort_keys_only::<T, P, A, Key32, S>(v, proj, stop).map(|()| true)
     } else if s.all_fixed() && s.total_bits() <= 32 {
-        sort_records_as::<T, P, A, Rec32>(v, proj, sparse)
+        sort_records_as::<T, P, A, Rec32, S>(v, proj, sparse, stop)
     } else if s.all_fixed() && s.total_bits() <= 64 && keys_only {
-        sort_keys_only::<T, P, A, Key64>(v, proj).map(|()| true)
+        sort_keys_only::<T, P, A, Key64, S>(v, proj, stop).map(|()| true)
     } else if s.all_fixed() && s.total_bits() <= 64 {
-        sort_records_as::<T, P, A, Rec64>(v, proj, sparse)
+        sort_records_as::<T, P, A, Rec64, S>(v, proj, sparse, stop)
     } else if s.n == 1 && s.part(0).bytes && !s.part(0).desc {
-        sort_records_as::<T, P, A, StrRec<false>>(v, proj, sparse)
+        sort_records_as::<T, P, A, StrRec<false>, S>(v, proj, sparse, stop)
     } else if s.n == 1 && s.part(0).bytes && s.part(0).desc {
-        sort_records_as::<T, P, A, StrRec<true>>(v, proj, sparse)
+        sort_records_as::<T, P, A, StrRec<true>, S>(v, proj, sparse, stop)
     } else {
-        sort_records_as::<T, P, A, CompRec<P::K>>(v, proj, sparse)
+        sort_records_as::<T, P, A, CompRec<P::K>, S>(v, proj, sparse, stop)
     }
 }
 
@@ -777,25 +965,31 @@ impl<U: Copy, const W: usize> Elem for Bits<U, W> {
 }
 
 /// The view of the caller's elements for the displaced-element route.
-pub struct ElemView<T, E: Elem, O, A> {
+pub struct ElemView<T, E: Elem, O, A, S = NoPoll> {
     p: *mut E,
     n: usize,
     order: *mut O,
+    stop: S,
     _m: PhantomData<fn() -> (T, A)>,
 }
-impl<T, E: Elem, O, A> Clone for ElemView<T, E, O, A> {
+impl<T, E: Elem, O, A, S: Copy> Clone for ElemView<T, E, O, A, S> {
     fn clone(&self) -> Self {
         *self
     }
 }
-impl<T, E: Elem, O, A> Copy for ElemView<T, E, O, A> {}
-impl<T, E: Elem, O: FnMut(&T, &T) -> i32, A: Alloc> Arr for ElemView<T, E, O, A> {
+impl<T, E: Elem, O, A, S: Copy> Copy for ElemView<T, E, O, A, S> {}
+impl<T, E: Elem, O: FnMut(&T, &T) -> i32, A: Alloc, S: Poll> Arr for ElemView<T, E, O, A, S> {
     type T = E;
     type H = NoHooks;
     type A = A;
+    type P = S;
+    #[inline(always)]
+    fn stop(self) -> S {
+        self.stop
+    }
     #[inline(always)]
     fn with_range(self, p: *mut E, n: usize) -> Self {
-        ElemView { p, n, order: self.order, _m: PhantomData }
+        ElemView { p, n, order: self.order, stop: self.stop, _m: PhantomData }
     }
     #[inline(always)]
     fn size(self) -> usize {
@@ -840,17 +1034,23 @@ impl<T, E: Elem, O: FnMut(&T, &T) -> i32, A: Alloc> Arr for ElemView<T, E, O, A>
 /// Runs the displaced-element route on elements of up to
 /// `COMPARATOR_ROUTE_MAX` bytes. Ok(true) when the slice is sorted;
 /// Ok(false), with the slice untouched, when the route gave up. A panic in
-/// `order` leaves every element in the slice.
-pub(crate) fn sort_displaced_elements<T, A: Alloc, O: FnMut(&T, &T) -> i32>(v: &mut [T], mut order: O) -> bool {
+/// `order` or a stop leaves every element in the slice.
+pub(crate) fn sort_displaced_elements<T, A: Alloc, O: FnMut(&T, &T) -> i32, S: Poll>(v: &mut [T], mut order: O, stop: S) -> Result<bool, Halt> {
     macro_rules! run {
         ($u:ty, $w:expr) => {{
-            let view = ElemView::<T, Bits<$u, $w>, O, A> { p: v.as_mut_ptr() as *mut Bits<$u, $w>, n: v.len(), order: &mut order as *mut O, _m: PhantomData };
-            return sort_displaced(view, v.len()).unwrap_or(false); // nothing was moved: the route restores the range before it gives up
+            let view = ElemView::<T, Bits<$u, $w>, O, A, S> { p: v.as_mut_ptr() as *mut Bits<$u, $w>, n: v.len(), order: &mut order as *mut O, stop, _m: PhantomData };
+            // Nothing was moved when the route gives up or cannot allocate:
+            // it restores the range first. A stop leaves every element in it.
+            return match sort_displaced(view, v.len()) {
+                Ok(sorted) => Ok(sorted),
+                Err(Halt::Alloc) => Ok(false),
+                Err(Halt::Stopped) => Err(Halt::Stopped),
+            };
         }};
     }
     let (size, align) = (core::mem::size_of::<T>(), core::mem::align_of::<T>());
     if size == 0 || size > COMPARATOR_ROUTE_MAX || align > 8 {
-        return false;
+        return Ok(false);
     }
     match (align, size) {
         (8, 8) => run!(u64, 1),
@@ -901,47 +1101,58 @@ pub(crate) fn sort_displaced_elements<T, A: Alloc, O: FnMut(&T, &T) -> i32>(v: &
         (1, 14) => run!(u8, 14),
         (1, 15) => run!(u8, 15),
         (1, 16) => run!(u8, 16),
-        _ => false,
+        _ => Ok(false),
     }
 }
 
 // ---- the entry points -----------------------------------------------------------------------
 
 /// Sorts `v` by the projection. Generic over the allocator for the tests.
-pub fn sort_by_key_impl<T, P: Proj<T>, A: Alloc>(v: &mut [T], mut proj: P) {
+pub fn sort_by_key_impl<T, P: Proj<T>, A: Alloc>(v: &mut [T], proj: P) {
+    let _ = sort_by_key_with::<T, P, A, NoPoll>(v, proj, NoPoll); // NoPoll never stops
+}
+
+/// Sorts `v` by the projection, asking `stop` between stretches of every
+/// pass. `Err(Halt::Stopped)` leaves a permutation of the input: every
+/// element exactly once.
+pub fn sort_by_key_with<T, P: Proj<T>, A: Alloc, S: Poll>(v: &mut [T], mut proj: P, stop: S) -> Result<(), Halt> {
     const {
         assert!(<P::K as Key>::SHAPE.is_valid(), "brainsort: a key must have between 1 and 32 leaves");
     }
     let n = v.len();
     if n < 2 {
-        return;
+        return Ok(());
     }
     if n <= SMALL_SORT {
         small_sort(v, |a, b| proj.hold(a).cmp_key(&proj.hold(b)) == Ordering::Less);
-        return;
+        return Ok(());
     }
-    let s = prescan(v, &mut proj);
+    let s = prescan(v, &mut proj, stop)?;
     if s.shape == Shape::Sorted {
-        return;
+        return Ok(());
     }
     if s.shape == Shape::Reversed {
-        reverse_stable(v, &s, |a, b| proj.hold(a).cmp_key(&proj.hold(b)) == Ordering::Equal);
-        return;
+        return reverse_stable(v, &s, |a, b| proj.hold(a).cmp_key(&proj.hold(b)) == Ordering::Equal, stop);
     }
     let nearly = s.shape == Shape::NearlySorted;
     // Small elements are sorted in place by the displaced-element route;
     // large ones go through the records and a sparse permutation, which
     // moves only the elements that are out of place.
-    if nearly && core::mem::size_of::<T>() <= ELEMENT_ROUTE_MAX && sort_displaced_elements::<T, A, _>(v, |a, b| ord3(proj.hold(a).cmp_key(&proj.hold(b)))) {
-        return;
+    if nearly && core::mem::size_of::<T>() <= ELEMENT_ROUTE_MAX && sort_displaced_elements::<T, A, _, S>(v, |a, b| ord3(proj.hold(a).cmp_key(&proj.hold(b))), stop)? {
+        return Ok(());
     }
     if n <= u32::MAX as usize {
-        if let Ok(true) = sort_records::<T, P, A>(v, &mut proj, nearly) {
-            return;
+        match sort_records::<T, P, A, S>(v, &mut proj, nearly, stop) {
+            Ok(true) => return Ok(()),
+            Err(Halt::Stopped) => return Err(Halt::Stopped),
+            Ok(false) | Err(Halt::Alloc) => {} // the range is untouched: sort it by comparison instead
         }
-        // the range is untouched: sort it by comparison instead
+    }
+    if S::ACTIVE {
+        return crate::compsort::sort_until::<T, A, _, S>(v, &mut |a, b| proj.hold(a).cmp_key(&proj.hold(b)), stop);
     }
     v.sort_by(|a, b| proj.hold(a).cmp_key(&proj.hold(b)));
+    Ok(())
 }
 
 #[inline(always)]
@@ -958,46 +1169,71 @@ pub(crate) fn ord3(o: Ordering) -> i32 {
 /// natural runs merged, the standard library's stable sort otherwise), on
 /// the elements themselves up to 16 bytes and through an index array
 /// beyond that.
-pub fn sort_by_impl<T, A: Alloc, F: FnMut(&T, &T) -> Ordering>(v: &mut [T], mut cmp: F) {
+pub fn sort_by_impl<T, A: Alloc, F: FnMut(&T, &T) -> Ordering>(v: &mut [T], cmp: F) {
+    let _ = sort_by_with::<T, A, F, NoPoll>(v, cmp, NoPoll); // NoPoll never stops
+}
+
+/// `sort_by_impl`, asking `stop` between stretches of every pass.
+/// `Err(Halt::Stopped)` leaves a permutation of the input.
+pub fn sort_by_with<T, A: Alloc, F: FnMut(&T, &T) -> Ordering, S: Poll>(v: &mut [T], mut cmp: F, stop: S) -> Result<(), Halt> {
     let n = v.len();
     if n < 2 {
-        return;
+        return Ok(());
     }
     if n <= SMALL_SORT {
         small_sort(v, |a, b| cmp(a, b) == Ordering::Less);
-        return;
+        return Ok(());
     }
-    let s = prescan_cmp(v, &mut cmp);
+    let s = prescan_cmp(v, &mut cmp, stop)?;
     if s.shape == Shape::Sorted {
-        return;
+        return Ok(());
     }
     if s.shape == Shape::Reversed {
-        reverse_stable(v, &s, |a, b| cmp(a, b) == Ordering::Equal);
-        return;
+        return reverse_stable(v, &s, |a, b| cmp(a, b) == Ordering::Equal, stop);
     }
     let nearly = s.shape == Shape::NearlySorted;
-    if nearly && sort_displaced_elements::<T, A, _>(v, |a, b| ord3(cmp(a, b))) {
-        return;
+    if nearly && sort_displaced_elements::<T, A, _, S>(v, |a, b| ord3(cmp(a, b)), stop)? {
+        return Ok(());
     }
     if core::mem::size_of::<T>() > ELEMENT_ROUTE_MAX && n <= u32::MAX as usize {
         // The element route above tried the displaced elements in place up
         // to COMPARATOR_ROUTE_MAX bytes and gave up; larger elements get
         // that route on the indices.
         let try_displaced = nearly && core::mem::size_of::<T>() > COMPARATOR_ROUTE_MAX;
-        if sort_by_indices::<T, A, F>(v, &mut cmp, nearly, try_displaced, true) {
-            return;
+        if S::ACTIVE {
+            // The merge sort of a sort that can be stopped runs on the
+            // elements: merged runs of indices point at the elements in key
+            // order, so every comparison would load an element from a random
+            // place, where the standard library's partitions keep the
+            // indices of each part in input order.
+            if try_displaced && sort_by_indices::<T, A, F, S>(v, &mut cmp, nearly, true, false, stop)? {
+                return Ok(());
+            }
+        } else if sort_by_indices::<T, A, F, S>(v, &mut cmp, nearly, try_displaced, true, stop)? {
+            return Ok(());
         }
     }
-    comparison_sort::<T, A, F>(v, &mut cmp);
+    comparison_sort_with::<T, A, F, S>(v, &mut cmp, stop)
 }
 
 /// The comparison sort of a slice by a comparator: long natural runs are
 /// merged as they are (compsort.rs); anything else is the standard
 /// library's stable sort.
+#[cfg(feature = "__internals")]
 pub fn comparison_sort<T, A: Alloc, F: FnMut(&T, &T) -> Ordering>(v: &mut [T], cmp: &mut F) {
+    let _ = comparison_sort_with::<T, A, F, NoPoll>(v, cmp, NoPoll); // NoPoll never stops
+}
+
+/// `comparison_sort` with a stop check. The standard library's sort cannot
+/// be stopped, so a sort that can be gets the merge sort of compsort.rs.
+pub fn comparison_sort_with<T, A: Alloc, F: FnMut(&T, &T) -> Ordering, S: Poll>(v: &mut [T], cmp: &mut F, stop: S) -> Result<(), Halt> {
+    if S::ACTIVE {
+        return crate::compsort::sort_until::<T, A, _, S>(v, cmp, stop);
+    }
     if !crate::compsort::merge_natural_runs::<T, A, _>(v, &mut |a, b| cmp(a, b) == Ordering::Less) {
         v.sort_by(|a, b| cmp(a, b));
     }
+    Ok(())
 }
 
 /// The comparator sort of elements over 16 bytes: an array of the indices
@@ -1008,16 +1244,22 @@ pub fn comparison_sort<T, A: Alloc, F: FnMut(&T, &T) -> Ordering>(v: &mut [T], c
 /// leaves the slice untouched, because nothing moves before the last
 /// comparison. False, with the slice untouched, if the index array cannot
 /// be allocated, or, without `fallback`, if the displaced-element route
-/// was the only one asked for and gave up.
-pub(crate) fn sort_by_indices<T, A: Alloc, F: FnMut(&T, &T) -> Ordering>(v: &mut [T], cmp: &mut F, sparse: bool, try_displaced: bool, fallback: bool) -> bool {
+/// was the only one asked for and gave up. A stop before the permutation
+/// leaves the slice untouched.
+pub(crate) fn sort_by_indices<T, A: Alloc, F: FnMut(&T, &T) -> Ordering, S: Poll>(v: &mut [T], cmp: &mut F, sparse: bool, try_displaced: bool, fallback: bool, stop: S) -> Result<bool, Halt> {
     let n = v.len();
     let Ok(idx) = Buf::<u32, A>::new(n) else {
-        return false;
+        return Ok(false);
     };
     let ix = idx.ptr();
-    for i in 0..n {
-        // SAFETY: n slots.
-        unsafe { ptr::write(ix.add(i), i as u32) };
+    let mut i0 = 0;
+    while i0 < n {
+        let end = stop.span(i0, n)?;
+        for i in i0..end {
+            // SAFETY: n slots.
+            unsafe { ptr::write(ix.add(i), i as u32) };
+        }
+        i0 = end;
     }
     let base = v.as_ptr();
     // SAFETY: base points at n elements that are only read (through
@@ -1026,12 +1268,12 @@ pub(crate) fn sort_by_indices<T, A: Alloc, F: FnMut(&T, &T) -> Ordering>(v: &mut
     // SAFETY: ix holds n initialised indices, owned by `idx` for the whole
     // function.
     let indices = unsafe { core::slice::from_raw_parts_mut(ix, n) };
-    if !(try_displaced && sort_displaced_elements::<u32, A, _>(indices, |i, j| ord3(order(i, j)))) {
+    if !(try_displaced && sort_displaced_elements::<u32, A, _, S>(indices, |i, j| ord3(order(i, j)), stop)?) {
         if !fallback {
-            return false;
+            return Ok(false);
         }
-        comparison_sort::<u32, A, _>(indices, &mut order);
+        comparison_sort_with::<u32, A, _, S>(indices, &mut order, stop)?;
     }
-    permute::<T, *mut u32, A>(v, ix, n, sparse);
-    true
+    permute::<T, *mut u32, A, S>(v, ix, n, sparse, stop)?;
+    Ok(true)
 }

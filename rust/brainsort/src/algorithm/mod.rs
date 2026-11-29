@@ -15,7 +15,7 @@ pub mod radix_route;
 pub mod runs;
 pub mod scout;
 
-use crate::view::{AllocError, Arr, AuxBuffer, AuxRaw, DepthScope, Elem, Hooks, Stat, insertion_sort};
+use crate::view::{AllocError, Arr, AuxBuffer, AuxRaw, DepthScope, Elem, Halt, Hooks, Poll, Stat, insertion_sort};
 use radix_route::HistStore;
 
 /// Below this: insertion sort.
@@ -156,7 +156,9 @@ impl<V: Arr> Scratch<V> {
 /// but the largest group recurse, the largest one loops, so the recursion
 /// depth is at most log2(n). With `free` (fixed keys only) the result may
 /// stay in the scratch buffer; `ended_in_src` says whether it is in a.
-pub fn sort_range<V: Arr>(mut a: V, scratch: &mut Scratch<V>, mut n: usize, mut chunk: i32, free: bool, ended_in_src: &mut bool, digit_bits: u32) -> Result<(), AllocError> {
+/// A stop (`Halt::Stopped`) can come between any two stretches of a pass;
+/// the elements may then be spread over the view and the scratch buffer.
+pub fn sort_range<V: Arr>(mut a: V, scratch: &mut Scratch<V>, mut n: usize, mut chunk: i32, free: bool, ended_in_src: &mut bool, digit_bits: u32) -> Result<(), Halt> {
     let _depth = DepthScope::<V::H>::new();
     *ended_in_src = true;
     loop {
@@ -164,10 +166,10 @@ pub fn sort_range<V: Arr>(mut a: V, scratch: &mut Scratch<V>, mut n: usize, mut 
             return Ok(());
         }
         if n <= INSERTION_MAX {
-            insertion_sort(a, 0, n);
+            insertion_sort(a, 0, n)?;
             return Ok(());
         }
-        let s = scout::scout(a, n, chunk);
+        let s = scout::scout(a, n, chunk)?;
         if !s.committed {
             if s.descents == 0 {
                 // route 1: sorted
@@ -181,8 +183,7 @@ pub fn sort_range<V: Arr>(mut a: V, scratch: &mut Scratch<V>, mut n: usize, mut 
                 if V::H::COUNTED {
                     V::H::note_route(2);
                 }
-                monotone::stable_reverse(a, n, &s);
-                return Ok(());
+                return monotone::stable_reverse(a, n, &s);
             }
             if s.tracking {
                 // route 2b: at most MAX_RUNS runs
@@ -221,12 +222,26 @@ pub fn sort_range<V: Arr>(mut a: V, scratch: &mut Scratch<V>, mut n: usize, mut 
         // that has not reached the end of its keys is sorted on the next
         // chunk.
         let (mut g, mut big_g, mut big_len) = (0usize, 0usize, 0usize);
+        let mut paid = 0usize; // the elements of the walk the stop budget has covered
         while g < n {
+            if V::P::ACTIVE && g >= paid {
+                paid = a.stop().span(g, n)?;
+            }
             let eg = a.get(g);
             let k = V::key(eg, chunk);
             let mut e = g + 1;
-            while e < n && V::key(a.get(e), chunk) == k {
+            loop {
+                if V::P::ACTIVE && e >= paid && e < n {
+                    paid = a.stop().span(e, n)?;
+                }
+                if !(e < n && V::key(a.get(e), chunk) == k) {
+                    break;
+                }
                 e += 1;
+            }
+            if V::P::ACTIVE && paid > e {
+                a.stop().refund(paid - e); // the groups ask the budget themselves
+                paid = e;
             }
             if e - g > 1 && !<V::T as Elem>::chunk_ends(eg, chunk) {
                 if e - g > big_len {
@@ -254,14 +269,19 @@ pub fn sort_range<V: Arr>(mut a: V, scratch: &mut Scratch<V>, mut n: usize, mut 
 /// automatically. With `free` the sorted elements may be left in the
 /// scratch buffer instead of being copied back to a (a one-pass radix then
 /// saves that copy); the return value says whether they are in a, and
-/// `scratch.buffer()` holds them otherwise.
-pub fn brainsort_impl<V: Arr>(a: V, scratch: &mut Scratch<V>, free: bool, digit_bits: u32) -> Result<bool, AllocError> {
+/// `scratch.buffer()` holds them otherwise. `Err(Halt::Alloc)` when scratch
+/// memory could not be allocated, `Err(Halt::Stopped)` when the view's stop
+/// check said so. After either, the elements may be spread over the view
+/// and the scratch buffer: the callers sort records, keys or indices they
+/// built and drop them. (The only route that runs on a caller's elements,
+/// the displaced-element route, is called directly and puts them back.)
+pub fn brainsort_impl<V: Arr>(a: V, scratch: &mut Scratch<V>, free: bool, digit_bits: u32) -> Result<bool, Halt> {
     let n = a.size();
     if n < 2 {
         return Ok(true);
     }
     if n <= INSERTION_MAX {
-        insertion_sort(a, 0, n);
+        insertion_sort(a, 0, n)?;
         return Ok(true);
     }
     if n > 0xFFFF_FFFF {

@@ -13,7 +13,7 @@ use crate::algorithm::{COMMIT_BLOCK, Scratch};
 use crate::api::{PrescanResult, Shape};
 use crate::key::Prescan;
 use crate::radix::KeyFn;
-use crate::view::{AllocError, Arr, Elem, RadixKey, SimdKind};
+use crate::view::{Arr, Elem, Halt, Poll, RadixKey, SimdKind};
 use core::arch::x86_64::*;
 
 // ---- the scout ------------------------------------------------------------------------
@@ -74,7 +74,7 @@ fn skey64<T: Elem>(e: &T) -> i64 {
 /// and the two compare results are interleaved with a shift and a blend:
 /// bit b of the block mask belongs to element (b >> 1) + 4 * (b & 1).
 #[target_feature(enable = "avx2")]
-unsafe fn scout_avx2_32<T: Elem>(p: *const T, n: usize) -> ScoutResult {
+unsafe fn scout_avx2_32<T: Elem, P: Poll>(p: *const T, n: usize, stop: P) -> Result<ScoutResult, Halt> {
     const BIT_OF: [u8; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
     let mut r = ScoutResult::default();
     // SAFETY: the caller passes n >= 1 elements of 8 bytes.
@@ -82,33 +82,36 @@ unsafe fn scout_avx2_32<T: Elem>(p: *const T, n: usize) -> ScoutResult {
         let vk0 = _mm256_set1_epi32(skey32(&*p));
         let mut vmask = _mm256_setzero_si256();
         let (mut i, mut next_check) = (1usize, COMMIT_BLOCK);
-        while i + 8 <= n {
-            let c0 = _mm256_loadu_si256(p.add(i) as *const __m256i);
-            let c1 = _mm256_loadu_si256(p.add(i + 4) as *const __m256i);
-            let q0 = _mm256_loadu_si256(p.add(i - 1) as *const __m256i);
-            let q1 = _mm256_loadu_si256(p.add(i + 3) as *const __m256i);
-            vmask = _mm256_or_si256(vmask, _mm256_or_si256(_mm256_xor_si256(c0, vk0), _mm256_xor_si256(c1, vk0)));
-            let d = _mm256_blend_epi32::<0xAA>(_mm256_cmpgt_epi32(q0, c0), _mm256_slli_epi64::<32>(_mm256_cmpgt_epi32(q1, c1)));
-            let u = _mm256_blend_epi32::<0xAA>(_mm256_cmpgt_epi32(c0, q0), _mm256_slli_epi64::<32>(_mm256_cmpgt_epi32(c1, q1)));
-            scout_block::<8>(&mut r, _mm256_movemask_ps(_mm256_castsi256_ps(d)) as u32, _mm256_movemask_ps(_mm256_castsi256_ps(u)) as u32, i, &BIT_OF);
-            if i >= next_check {
-                next_check += COMMIT_BLOCK;
-                if commit_now(&r, i + 8) {
-                    r.committed = true;
-                    break;
+        'pass: while i + 8 <= n {
+            let paid = stop.span(i, n)?;
+            while i + 8 <= n && (!P::ACTIVE || i + 8 <= paid) {
+                let c0 = _mm256_loadu_si256(p.add(i) as *const __m256i);
+                let c1 = _mm256_loadu_si256(p.add(i + 4) as *const __m256i);
+                let q0 = _mm256_loadu_si256(p.add(i - 1) as *const __m256i);
+                let q1 = _mm256_loadu_si256(p.add(i + 3) as *const __m256i);
+                vmask = _mm256_or_si256(vmask, _mm256_or_si256(_mm256_xor_si256(c0, vk0), _mm256_xor_si256(c1, vk0)));
+                let d = _mm256_blend_epi32::<0xAA>(_mm256_cmpgt_epi32(q0, c0), _mm256_slli_epi64::<32>(_mm256_cmpgt_epi32(q1, c1)));
+                let u = _mm256_blend_epi32::<0xAA>(_mm256_cmpgt_epi32(c0, q0), _mm256_slli_epi64::<32>(_mm256_cmpgt_epi32(c1, q1)));
+                scout_block::<8>(&mut r, _mm256_movemask_ps(_mm256_castsi256_ps(d)) as u32, _mm256_movemask_ps(_mm256_castsi256_ps(u)) as u32, i, &BIT_OF);
+                if i >= next_check {
+                    next_check += COMMIT_BLOCK;
+                    if commit_now(&r, i + 8) {
+                        r.committed = true;
+                        break 'pass;
+                    }
                 }
+                i += 8;
             }
-            i += 8;
         }
         let mut lanes = [0u64; 4];
         _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, vmask);
         r.mask = ((lanes[0] | lanes[1] | lanes[2] | lanes[3]) as u32) as u64; // the keys are the low halves
         if r.committed {
-            return r; // the bits seen so far: a head start for the radix plan
+            return Ok(r); // the bits seen so far: a head start for the radix plan
         }
         scout_tail(&mut r, p, i, n);
         finish_runs(&mut r, n);
-        r
+        Ok(r)
     }
 }
 
@@ -140,7 +143,7 @@ unsafe fn gt64<const F64: bool>(x: __m256i, y: __m256i) -> __m256i {
 /// interleaved with one unpack, so bit b of the block mask belongs to
 /// element {0,2,1,3,4,6,5,7}[b].
 #[target_feature(enable = "avx2")]
-unsafe fn scout_avx2_64<T: Elem, const F64: bool>(p: *const T, n: usize) -> ScoutResult {
+unsafe fn scout_avx2_64<T: Elem, P: Poll, const F64: bool>(p: *const T, n: usize, stop: P) -> Result<ScoutResult, Halt> {
     const BIT_OF: [u8; 8] = [0, 2, 1, 3, 4, 6, 5, 7];
     let mut r = ScoutResult::default();
     // SAFETY: the caller passes n >= 1 elements of 16 bytes.
@@ -151,41 +154,44 @@ unsafe fn scout_avx2_64<T: Elem, const F64: bool>(p: *const T, n: usize) -> Scou
         let vk0 = _mm256_set1_epi64x(k0 as i64);
         let mut vmask = _mm256_setzero_si256();
         let (mut i, mut next_check) = (1usize, COMMIT_BLOCK);
-        while i + 8 <= n {
-            let ld = |k: usize| _mm256_loadu_si256(p.add(k) as *const __m256i);
-            let (c0, c1, c2, c3) = (ld(i), ld(i + 2), ld(i + 4), ld(i + 6));
-            let (q0, q1, q2, q3) = (ld(i - 1), ld(i + 1), ld(i + 3), ld(i + 5));
-            let mut keys0 = _mm256_unpacklo_epi64(c0, c1);
-            let mut keys1 = _mm256_unpacklo_epi64(c2, c3);
-            if F64 {
-                keys0 = f64_order_key(keys0);
-                keys1 = f64_order_key(keys1);
-            }
-            vmask = _mm256_or_si256(vmask, _mm256_or_si256(_mm256_xor_si256(keys0, vk0), _mm256_xor_si256(keys1, vk0)));
-            let mm = |x: __m256i| _mm256_movemask_pd(_mm256_castsi256_pd(x)) as u32;
-            let d0 = mm(_mm256_unpacklo_epi64(gt64::<F64>(q0, c0), gt64::<F64>(q1, c1)));
-            let d1 = mm(_mm256_unpacklo_epi64(gt64::<F64>(q2, c2), gt64::<F64>(q3, c3)));
-            let u0 = mm(_mm256_unpacklo_epi64(gt64::<F64>(c0, q0), gt64::<F64>(c1, q1)));
-            let u1 = mm(_mm256_unpacklo_epi64(gt64::<F64>(c2, q2), gt64::<F64>(c3, q3)));
-            scout_block::<8>(&mut r, d0 | (d1 << 4), u0 | (u1 << 4), i, &BIT_OF);
-            if i >= next_check {
-                next_check += COMMIT_BLOCK;
-                if commit_now(&r, i + 8) {
-                    r.committed = true;
-                    break;
+        'pass: while i + 8 <= n {
+            let paid = stop.span(i, n)?;
+            while i + 8 <= n && (!P::ACTIVE || i + 8 <= paid) {
+                let ld = |k: usize| _mm256_loadu_si256(p.add(k) as *const __m256i);
+                let (c0, c1, c2, c3) = (ld(i), ld(i + 2), ld(i + 4), ld(i + 6));
+                let (q0, q1, q2, q3) = (ld(i - 1), ld(i + 1), ld(i + 3), ld(i + 5));
+                let mut keys0 = _mm256_unpacklo_epi64(c0, c1);
+                let mut keys1 = _mm256_unpacklo_epi64(c2, c3);
+                if F64 {
+                    keys0 = f64_order_key(keys0);
+                    keys1 = f64_order_key(keys1);
                 }
+                vmask = _mm256_or_si256(vmask, _mm256_or_si256(_mm256_xor_si256(keys0, vk0), _mm256_xor_si256(keys1, vk0)));
+                let mm = |x: __m256i| _mm256_movemask_pd(_mm256_castsi256_pd(x)) as u32;
+                let d0 = mm(_mm256_unpacklo_epi64(gt64::<F64>(q0, c0), gt64::<F64>(q1, c1)));
+                let d1 = mm(_mm256_unpacklo_epi64(gt64::<F64>(q2, c2), gt64::<F64>(q3, c3)));
+                let u0 = mm(_mm256_unpacklo_epi64(gt64::<F64>(c0, q0), gt64::<F64>(c1, q1)));
+                let u1 = mm(_mm256_unpacklo_epi64(gt64::<F64>(c2, q2), gt64::<F64>(c3, q3)));
+                scout_block::<8>(&mut r, d0 | (d1 << 4), u0 | (u1 << 4), i, &BIT_OF);
+                if i >= next_check {
+                    next_check += COMMIT_BLOCK;
+                    if commit_now(&r, i + 8) {
+                        r.committed = true;
+                        break 'pass;
+                    }
+                }
+                i += 8;
             }
-            i += 8;
         }
         let mut lanes = [0u64; 4];
         _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, vmask);
         r.mask = lanes[0] | lanes[1] | lanes[2] | lanes[3];
         if r.committed {
-            return r;
+            return Ok(r);
         }
         scout_tail(&mut r, p, i, n);
         finish_runs(&mut r, n);
-        r
+        Ok(r)
     }
 }
 
@@ -193,7 +199,7 @@ unsafe fn scout_avx2_64<T: Elem, const F64: bool>(p: *const T, n: usize) -> Scou
 /// block: two vectors of four, each compared with the vector one element
 /// behind it; bit e of the block mask belongs to element e.
 #[target_feature(enable = "avx2")]
-unsafe fn scout_avx2_k64<T: Elem>(p: *const T, n: usize) -> ScoutResult {
+unsafe fn scout_avx2_k64<T: Elem, P: Poll>(p: *const T, n: usize, stop: P) -> Result<ScoutResult, Halt> {
     const BIT_OF: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
     let mut r = ScoutResult::default();
     // SAFETY: the caller passes n >= 1 elements of 8 bytes.
@@ -201,33 +207,36 @@ unsafe fn scout_avx2_k64<T: Elem>(p: *const T, n: usize) -> ScoutResult {
         let vk0 = _mm256_set1_epi64x(skey64(&*p));
         let mut vmask = _mm256_setzero_si256();
         let (mut i, mut next_check) = (1usize, COMMIT_BLOCK);
-        while i + 8 <= n {
-            let ld = |k: usize| _mm256_loadu_si256(p.add(k) as *const __m256i);
-            let (c0, c1) = (ld(i), ld(i + 4));
-            let (q0, q1) = (ld(i - 1), ld(i + 3));
-            vmask = _mm256_or_si256(vmask, _mm256_or_si256(_mm256_xor_si256(c0, vk0), _mm256_xor_si256(c1, vk0)));
-            let mm = |x: __m256i| _mm256_movemask_pd(_mm256_castsi256_pd(x)) as u32;
-            let d = mm(_mm256_cmpgt_epi64(q0, c0)) | (mm(_mm256_cmpgt_epi64(q1, c1)) << 4);
-            let u = mm(_mm256_cmpgt_epi64(c0, q0)) | (mm(_mm256_cmpgt_epi64(c1, q1)) << 4);
-            scout_block::<8>(&mut r, d, u, i, &BIT_OF);
-            if i >= next_check {
-                next_check += COMMIT_BLOCK;
-                if commit_now(&r, i + 8) {
-                    r.committed = true;
-                    break;
+        'pass: while i + 8 <= n {
+            let paid = stop.span(i, n)?;
+            while i + 8 <= n && (!P::ACTIVE || i + 8 <= paid) {
+                let ld = |k: usize| _mm256_loadu_si256(p.add(k) as *const __m256i);
+                let (c0, c1) = (ld(i), ld(i + 4));
+                let (q0, q1) = (ld(i - 1), ld(i + 3));
+                vmask = _mm256_or_si256(vmask, _mm256_or_si256(_mm256_xor_si256(c0, vk0), _mm256_xor_si256(c1, vk0)));
+                let mm = |x: __m256i| _mm256_movemask_pd(_mm256_castsi256_pd(x)) as u32;
+                let d = mm(_mm256_cmpgt_epi64(q0, c0)) | (mm(_mm256_cmpgt_epi64(q1, c1)) << 4);
+                let u = mm(_mm256_cmpgt_epi64(c0, q0)) | (mm(_mm256_cmpgt_epi64(c1, q1)) << 4);
+                scout_block::<8>(&mut r, d, u, i, &BIT_OF);
+                if i >= next_check {
+                    next_check += COMMIT_BLOCK;
+                    if commit_now(&r, i + 8) {
+                        r.committed = true;
+                        break 'pass;
+                    }
                 }
+                i += 8;
             }
-            i += 8;
         }
         let mut lanes = [0u64; 4];
         _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, vmask);
         r.mask = lanes[0] | lanes[1] | lanes[2] | lanes[3];
         if r.committed {
-            return r;
+            return Ok(r);
         }
         scout_tail(&mut r, p, i, n);
         finish_runs(&mut r, n);
-        r
+        Ok(r)
     }
 }
 
@@ -235,7 +244,7 @@ unsafe fn scout_avx2_k64<T: Elem>(p: *const T, n: usize) -> ScoutResult {
 /// block: two vectors of eight, each compared with the vector one element
 /// behind it; bit e of the block mask belongs to element e.
 #[target_feature(enable = "avx2")]
-unsafe fn scout_avx2_k32<T: Elem>(p: *const T, n: usize) -> ScoutResult {
+unsafe fn scout_avx2_k32<T: Elem, P: Poll>(p: *const T, n: usize, stop: P) -> Result<ScoutResult, Halt> {
     const BIT_OF: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
     let mut r = ScoutResult::default();
     // SAFETY: the caller passes n >= 1 elements of 4 bytes.
@@ -243,34 +252,37 @@ unsafe fn scout_avx2_k32<T: Elem>(p: *const T, n: usize) -> ScoutResult {
         let vk0 = _mm256_set1_epi32(skey32(&*p));
         let mut vmask = _mm256_setzero_si256();
         let (mut i, mut next_check) = (1usize, COMMIT_BLOCK);
-        while i + 16 <= n {
-            let ld = |k: usize| _mm256_loadu_si256(p.add(k) as *const __m256i);
-            let (c0, c1) = (ld(i), ld(i + 8));
-            let (q0, q1) = (ld(i - 1), ld(i + 7));
-            vmask = _mm256_or_si256(vmask, _mm256_or_si256(_mm256_xor_si256(c0, vk0), _mm256_xor_si256(c1, vk0)));
-            let mm = |x: __m256i| _mm256_movemask_ps(_mm256_castsi256_ps(x)) as u32;
-            let d = mm(_mm256_cmpgt_epi32(q0, c0)) | (mm(_mm256_cmpgt_epi32(q1, c1)) << 8);
-            let u = mm(_mm256_cmpgt_epi32(c0, q0)) | (mm(_mm256_cmpgt_epi32(c1, q1)) << 8);
-            scout_block::<16>(&mut r, d, u, i, &BIT_OF);
-            if i >= next_check {
-                next_check += COMMIT_BLOCK;
-                if commit_now(&r, i + 16) {
-                    r.committed = true;
-                    break;
+        'pass: while i + 16 <= n {
+            let paid = stop.span(i, n)?;
+            while i + 16 <= n && (!P::ACTIVE || i + 16 <= paid) {
+                let ld = |k: usize| _mm256_loadu_si256(p.add(k) as *const __m256i);
+                let (c0, c1) = (ld(i), ld(i + 8));
+                let (q0, q1) = (ld(i - 1), ld(i + 7));
+                vmask = _mm256_or_si256(vmask, _mm256_or_si256(_mm256_xor_si256(c0, vk0), _mm256_xor_si256(c1, vk0)));
+                let mm = |x: __m256i| _mm256_movemask_ps(_mm256_castsi256_ps(x)) as u32;
+                let d = mm(_mm256_cmpgt_epi32(q0, c0)) | (mm(_mm256_cmpgt_epi32(q1, c1)) << 8);
+                let u = mm(_mm256_cmpgt_epi32(c0, q0)) | (mm(_mm256_cmpgt_epi32(c1, q1)) << 8);
+                scout_block::<16>(&mut r, d, u, i, &BIT_OF);
+                if i >= next_check {
+                    next_check += COMMIT_BLOCK;
+                    if commit_now(&r, i + 16) {
+                        r.committed = true;
+                        break 'pass;
+                    }
                 }
+                i += 16;
             }
-            i += 16;
         }
         let mut lanes = [0u64; 4];
         _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, vmask);
         let m = lanes[0] | lanes[1] | lanes[2] | lanes[3];
         r.mask = ((m | (m >> 32)) as u32) as u64;
         if r.committed {
-            return r;
+            return Ok(r);
         }
         scout_tail(&mut r, p, i, n);
         finish_runs(&mut r, n);
-        r
+        Ok(r)
     }
 }
 
@@ -279,43 +291,47 @@ unsafe fn scout_avx2_k32<T: Elem>(p: *const T, n: usize) -> ScoutResult {
 /// # Safety
 /// AVX2 is available; `p` holds `n >= 1` elements.
 #[inline]
-pub unsafe fn scout_avx2<T: Elem>(p: *const T, n: usize) -> ScoutResult {
+pub unsafe fn scout_avx2<T: Elem, P: Poll>(p: *const T, n: usize, stop: P) -> Result<ScoutResult, Halt> {
     // SAFETY: the caller's contract.
     unsafe {
         match T::SIMD {
-            SimdKind::I32 => scout_avx2_32(p, n),
-            SimdKind::K64 => scout_avx2_k64(p, n),
-            SimdKind::K32 => scout_avx2_k32(p, n),
-            SimdKind::F64 => scout_avx2_64::<T, true>(p, n),
-            _ => scout_avx2_64::<T, false>(p, n),
+            SimdKind::I32 => scout_avx2_32(p, n, stop),
+            SimdKind::K64 => scout_avx2_k64(p, n, stop),
+            SimdKind::K32 => scout_avx2_k32(p, n, stop),
+            SimdKind::F64 => scout_avx2_64::<T, P, true>(p, n, stop),
+            _ => scout_avx2_64::<T, P, false>(p, n, stop),
         }
     }
 }
 
 /// In-place reversal of 4-, 8- or 16-byte elements, eight, four or two per
-/// vector from each end. Type-agnostic: it moves bytes.
+/// vector from each end. Type-agnostic: it moves bytes. A pair of elements
+/// is a unit of the stop budget; every step keeps the range a permutation.
 ///
 /// # Safety
 /// AVX2 is available; `p` holds `n` elements of 4, 8 or 16 bytes.
 #[target_feature(enable = "avx2")]
-pub unsafe fn reverse_avx2<T: Copy>(p: *mut T, n: usize) {
+pub unsafe fn reverse_avx2<T: Copy, P: Poll>(p: *mut T, n: usize, stop: P) -> Result<(), Halt> {
     let v = 32 / core::mem::size_of::<T>();
     let (mut lo, mut hi) = (0usize, n);
     // SAFETY: the caller's contract; every access stays inside [0, n).
     unsafe {
         while hi - lo >= 2 * v {
-            let a = _mm256_loadu_si256(p.add(lo) as *const __m256i);
-            let b = _mm256_loadu_si256(p.add(hi - v) as *const __m256i);
-            let rev = |x: __m256i| match core::mem::size_of::<T>() {
-                4 => _mm256_permutevar8x32_epi32(x, _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0)),
-                8 => _mm256_permute4x64_epi64::<0b00_01_10_11>(x),
-                _ => _mm256_permute4x64_epi64::<0b01_00_11_10>(x),
-            };
-            let (ra, rb) = (rev(a), rev(b));
-            _mm256_storeu_si256(p.add(lo) as *mut __m256i, rb);
-            _mm256_storeu_si256(p.add(hi - v) as *mut __m256i, ra);
-            lo += v;
-            hi -= v;
+            let paid = lo + stop.span(0, (hi - lo) / 2)?; // lo may advance this far
+            while hi - lo >= 2 * v && (!P::ACTIVE || lo + v <= paid) {
+                let a = _mm256_loadu_si256(p.add(lo) as *const __m256i);
+                let b = _mm256_loadu_si256(p.add(hi - v) as *const __m256i);
+                let rev = |x: __m256i| match core::mem::size_of::<T>() {
+                    4 => _mm256_permutevar8x32_epi32(x, _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0)),
+                    8 => _mm256_permute4x64_epi64::<0b00_01_10_11>(x),
+                    _ => _mm256_permute4x64_epi64::<0b01_00_11_10>(x),
+                };
+                let (ra, rb) = (rev(a), rev(b));
+                _mm256_storeu_si256(p.add(lo) as *mut __m256i, rb);
+                _mm256_storeu_si256(p.add(hi - v) as *mut __m256i, ra);
+                lo += v;
+                hi -= v;
+            }
         }
         while lo + 1 < hi {
             hi -= 1;
@@ -323,6 +339,7 @@ pub unsafe fn reverse_avx2<T: Copy>(p: *mut T, n: usize) {
             lo += 1;
         }
     }
+    Ok(())
 }
 
 // ---- the split ----------------------------------------------------------------------------
@@ -490,12 +507,13 @@ unsafe fn compress_store<T>(dst: *mut T, v: __m256i, mask: u32, v_per: usize) {
 /// # Safety
 /// AVX2 is available; `a` holds `n` elements, `buf` `cap`.
 #[target_feature(enable = "avx2")]
-pub unsafe fn split_forward_avx2<V: Arr>(a: V, buf: V, n: usize, cap: usize, pivot: V::T, n_ge: &mut usize, mask: Option<&mut u64>) -> bool {
+pub unsafe fn split_forward_avx2<V: Arr>(a: V, buf: V, n: usize, cap: usize, pivot: V::T, n_ge: &mut usize, mask: Option<&mut u64>) -> Result<bool, Halt> {
     type K<V> = <<V as Arr>::T as Elem>::Key;
     let v_per = 32 / core::mem::size_of::<V::T>();
     let pa = a.data();
     let pb = buf.data();
     let src = a.data() as *const V::T;
+    let stop = a.stop();
     // SAFETY: the caller's contract; the vector loop keeps b + V <= cap and
     // w <= i so every 32-byte store lands on own slots or dead space.
     unsafe {
@@ -507,22 +525,28 @@ pub unsafe fn split_forward_avx2<V: Arr>(a: V, buf: V, n: usize, cap: usize, piv
         let mut vmask = _mm256_setzero_si256();
         let (mut w, mut b, mut i) = (0usize, 0usize, 0usize);
         while i + v_per <= n && b + v_per <= cap {
-            let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
-            let lt = lt_mask::<V::T>(v, vp, vk0, &mut vmask);
-            let ge = !lt & ((1u32 << v_per) - 1);
-            compress_store(pa.add(w), v, lt, v_per);
-            compress_store(pb.add(b), v, ge, v_per);
-            w += lt.count_ones() as usize;
-            b += ge.count_ones() as usize;
-            i += v_per;
+            let paid = stop.span(i, n)?;
+            while i + v_per <= n && b + v_per <= cap && (!V::P::ACTIVE || i + v_per <= paid) {
+                let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
+                let lt = lt_mask::<V::T>(v, vp, vk0, &mut vmask);
+                let ge = !lt & ((1u32 << v_per) - 1);
+                compress_store(pa.add(w), v, lt, v_per);
+                compress_store(pb.add(b), v, ge, v_per);
+                w += lt.count_ones() as usize;
+                b += ge.count_ones() as usize;
+                i += v_per;
+            }
         }
         let mut m = K::<V>::from_u64(fold_mask::<V::T>(vmask));
         // Scalar rest: same predicate on the keys, same stretch logic.
         let pk = <V::T as Elem>::radix_key(pivot, 0);
         while i < n {
-            let end = n.min(i + (cap - b));
+            let mut end = n.min(i + (cap - b));
             if end == i {
                 break;
+            }
+            if V::P::ACTIVE {
+                end = stop.span(i, end)?;
             }
             while i < end {
                 let e = *src.add(i);
@@ -538,7 +562,11 @@ pub unsafe fn split_forward_avx2<V: Arr>(a: V, buf: V, n: usize, cap: usize, piv
         }
         // The buffer is full: the rest still fits while it is kept, as in
         // the scalar split, which overflows only on a buffered element.
+        let mut paid = i;
         while i < n {
+            if V::P::ACTIVE && i >= paid {
+                paid = stop.span(i, n)?;
+            }
             let e = *src.add(i);
             let k = <V::T as Elem>::radix_key(e, 0);
             if k >= pk {
@@ -553,11 +581,11 @@ pub unsafe fn split_forward_avx2<V: Arr>(a: V, buf: V, n: usize, cap: usize, piv
             *mask |= m.to_u64();
         }
         if i < n {
-            crate::view::copy_forward(buf, 0, a, w, b);
-            return false;
+            crate::view::copy_forward(buf, 0, a, w, b)?;
+            return Ok(false);
         }
         *n_ge = b;
-        true
+        Ok(true)
     }
 }
 
@@ -598,12 +626,13 @@ pub unsafe fn split2_avx2<V: Arr>(
     c0_ge: &mut usize,
     n_ge: &mut usize,
     known: &mut bool,
-) -> bool {
+) -> Result<bool, Halt> {
     type K<V> = <<V as Arr>::T as Elem>::Key;
     let v_per = 32 / core::mem::size_of::<V::T>();
     let pa = a.data();
     let pb = buf.data();
     let src = a.data() as *const V::T;
+    let stop = a.stop();
     // SAFETY: as split_forward_avx2.
     unsafe {
         let vp1 = pivot_vec_key::<V::T>(t1.to_u64());
@@ -620,26 +649,32 @@ pub unsafe fn split2_avx2<V: Arr>(
         let (mut vmask, mut junk, mut vbad) = (_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256());
         let (mut w, mut b, mut i, mut c1, mut c3) = (0usize, 0usize, 0usize, 0usize, 0usize);
         while i + v_per <= n && b + v_per <= cap {
-            let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
-            let lt = lt_mask::<V::T>(v, vp2, vk0, &mut vmask);
-            let ge = !lt & ((1u32 << v_per) - 1);
-            c1 += lt_mask::<V::T>(v, vp1, vk0, &mut junk).count_ones() as usize;
-            c3 += lt_mask::<V::T>(v, vp3, vk0, &mut junk).count_ones() as usize;
-            let d = cmp_domain::<V::T>(v);
-            let eq = _mm256_or_si256(_mm256_or_si256(eq_keys::<V::T>(d, e0), eq_keys::<V::T>(d, e1)), _mm256_or_si256(eq_keys::<V::T>(d, e2), eq_keys::<V::T>(d, e3)));
-            vbad = _mm256_or_si256(vbad, _mm256_andnot_si256(eq, _mm256_set1_epi32(-1)));
-            compress_store(pa.add(w), v, lt, v_per);
-            compress_store(pb.add(b), v, ge, v_per);
-            w += lt.count_ones() as usize;
-            b += ge.count_ones() as usize;
-            i += v_per;
+            let paid = stop.span(i, n)?;
+            while i + v_per <= n && b + v_per <= cap && (!V::P::ACTIVE || i + v_per <= paid) {
+                let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
+                let lt = lt_mask::<V::T>(v, vp2, vk0, &mut vmask);
+                let ge = !lt & ((1u32 << v_per) - 1);
+                c1 += lt_mask::<V::T>(v, vp1, vk0, &mut junk).count_ones() as usize;
+                c3 += lt_mask::<V::T>(v, vp3, vk0, &mut junk).count_ones() as usize;
+                let d = cmp_domain::<V::T>(v);
+                let eq = _mm256_or_si256(_mm256_or_si256(eq_keys::<V::T>(d, e0), eq_keys::<V::T>(d, e1)), _mm256_or_si256(eq_keys::<V::T>(d, e2), eq_keys::<V::T>(d, e3)));
+                vbad = _mm256_or_si256(vbad, _mm256_andnot_si256(eq, _mm256_set1_epi32(-1)));
+                compress_store(pa.add(w), v, lt, v_per);
+                compress_store(pb.add(b), v, ge, v_per);
+                w += lt.count_ones() as usize;
+                b += ge.count_ones() as usize;
+                i += v_per;
+            }
         }
         let mut m = K::<V>::from_u64(fold_mask::<V::T>(vmask));
         let mut unknown = fold_mask::<V::T>(vbad) != 0;
         while i < n {
-            let end = n.min(i + (cap - b));
+            let mut end = n.min(i + (cap - b));
             if end == i {
                 break;
+            }
+            if V::P::ACTIVE {
+                end = stop.span(i, end)?;
             }
             while i < end {
                 let e = *src.add(i);
@@ -658,7 +693,11 @@ pub unsafe fn split2_avx2<V: Arr>(
         }
         // The buffer is full: the rest still fits while it is kept, as in
         // the scalar split, which overflows only on a buffered element.
+        let mut paid = i;
         while i < n {
+            if V::P::ACTIVE && i >= paid {
+                paid = stop.span(i, n)?;
+            }
             let e = *src.add(i);
             let k = <V::T as Elem>::radix_key(e, 0);
             if k >= t2 {
@@ -675,13 +714,13 @@ pub unsafe fn split2_avx2<V: Arr>(
         *xm = m.to_u64();
         *known = !unknown;
         if i < n {
-            crate::view::copy_forward(buf, 0, a, w, b);
-            return false;
+            crate::view::copy_forward(buf, 0, a, w, b)?;
+            return Ok(false);
         }
         *n_ge = b;
         *c0_lt = c1;
         *c0_ge = c3 - w;
-        true
+        Ok(true)
     }
 }
 
@@ -693,7 +732,7 @@ pub unsafe fn split2_avx2<V: Arr>(
 /// AVX2 is available; `src` holds `m` elements; `[o0, end1)` is inside `dst`.
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2")]
-pub unsafe fn partition2_avx2<T: Elem>(src: *const T, m: usize, dst: *mut T, o0: usize, o1: usize, end1: usize, t: T::Key) {
+pub unsafe fn partition2_avx2<T: Elem, P: Poll>(src: *const T, m: usize, dst: *mut T, o0: usize, o1: usize, end1: usize, t: T::Key, stop: P) -> Result<(), Halt> {
     let v_per = 32 / core::mem::size_of::<T>();
     // SAFETY: the caller's contract; the vector loop keeps both cursors a
     // full vector inside their regions.
@@ -703,16 +742,23 @@ pub unsafe fn partition2_avx2<T: Elem>(src: *const T, m: usize, dst: *mut T, o0:
         let mut junk = _mm256_setzero_si256();
         let (mut i, mut c0, mut c1) = (0usize, o0, o1);
         while i + v_per <= m && c0 + v_per <= o1 && c1 + v_per <= end1 {
-            let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
-            let lt = lt_mask::<T>(v, vp, vk0, &mut junk);
-            let ge = !lt & ((1u32 << v_per) - 1);
-            compress_store(dst.add(c0), v, lt, v_per);
-            compress_store(dst.add(c1), v, ge, v_per);
-            c0 += lt.count_ones() as usize;
-            c1 += ge.count_ones() as usize;
-            i += v_per;
+            let paid = stop.span(i, m)?;
+            while i + v_per <= m && c0 + v_per <= o1 && c1 + v_per <= end1 && (!P::ACTIVE || i + v_per <= paid) {
+                let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
+                let lt = lt_mask::<T>(v, vp, vk0, &mut junk);
+                let ge = !lt & ((1u32 << v_per) - 1);
+                compress_store(dst.add(c0), v, lt, v_per);
+                compress_store(dst.add(c1), v, ge, v_per);
+                c0 += lt.count_ones() as usize;
+                c1 += ge.count_ones() as usize;
+                i += v_per;
+            }
         }
+        let mut paid = i;
         while i < m && c0 < o1 && c1 < end1 {
+            if P::ACTIVE && i >= paid {
+                paid = stop.span(i, m)?;
+            }
             let e = *src.add(i);
             let g = (T::radix_key(e, 0) >= t) as usize;
             *dst.add(c0) = e;
@@ -722,6 +768,9 @@ pub unsafe fn partition2_avx2<T: Elem>(src: *const T, m: usize, dst: *mut T, o0:
             i += 1;
         }
         while i < m {
+            if P::ACTIVE && i >= paid {
+                paid = stop.span(i, m)?;
+            }
             let e = *src.add(i);
             if T::radix_key(e, 0) < t {
                 *dst.add(c0) = e;
@@ -733,6 +782,7 @@ pub unsafe fn partition2_avx2<T: Elem>(src: *const T, m: usize, dst: *mut T, o0:
             i += 1;
         }
     }
+    Ok(())
 }
 
 // ---- prefix sums ----------------------------------------------------------------------------
@@ -809,7 +859,7 @@ pub unsafe fn radix_exec_pext<V: Arr>(
     xm_out: &mut u64,
     free: bool,
     ended_in_src: &mut bool,
-) -> Result<bool, AllocError> {
+) -> Result<bool, Halt> {
     type K<V> = <<V as Arr>::T as Elem>::Key;
     crate::algorithm::radix_route::radix_exec(src, dst, n, chunk, p, PextKey { chunk, mask: K::<V>::from_u64(p.pmask) }, domain_mask, result_in_src, scratch, xm_out, free, ended_in_src)
 }
@@ -860,7 +910,7 @@ unsafe fn vnan(kind: Prescan, x: __m256i) -> bool {
 /// # Safety
 /// AVX2 is available; `p` holds `n >= 2` elements of the layout `kind`.
 #[target_feature(enable = "avx2")]
-pub unsafe fn prescan_avx2<const KIND: u8>(p: *const u8, n: usize) -> PrescanResult {
+pub unsafe fn prescan_avx2<const KIND: u8, P: Poll>(p: *const u8, n: usize, stop: P) -> Result<PrescanResult, Halt> {
     let kind = const { Prescan::from_code(KIND) }; // a constant, so every match on it folds away
     let esz = match kind {
         Prescan::I32 | Prescan::U32 | Prescan::F32 => 4usize,
@@ -895,18 +945,21 @@ pub unsafe fn prescan_avx2<const KIND: u8>(p: *const u8, n: usize) -> PrescanRes
             let _ = scalar(0, 0, &mut nan);
         }
         while i + v_per <= n {
-            let cur = _mm256_loadu_si256(p.add(i * esz) as *const __m256i);
-            let prev = _mm256_loadu_si256(p.add((i - 1) * esz) as *const __m256i);
-            desc += vgt(kind, prev, cur).count_ones() as usize;
-            asc += vgt(kind, cur, prev).count_ones() as usize;
-            nan |= vnan(kind, cur);
-            if i >= next_check {
-                next_check += 256;
-                if asc > 0 && desc > (i >> 3) + 64 {
-                    return r;
+            let paid = stop.span(i, n)?;
+            while i + v_per <= n && (!P::ACTIVE || i + v_per <= paid) {
+                let cur = _mm256_loadu_si256(p.add(i * esz) as *const __m256i);
+                let prev = _mm256_loadu_si256(p.add((i - 1) * esz) as *const __m256i);
+                desc += vgt(kind, prev, cur).count_ones() as usize;
+                asc += vgt(kind, cur, prev).count_ones() as usize;
+                nan |= vnan(kind, cur);
+                if i >= next_check {
+                    next_check += 256;
+                    if asc > 0 && desc > (i >> 3) + 64 {
+                        return Ok(r);
+                    }
                 }
+                i += v_per;
             }
-            i += v_per;
         }
         while i < n {
             let c = scalar(i - 1, i, &mut nan);
@@ -916,7 +969,7 @@ pub unsafe fn prescan_avx2<const KIND: u8>(p: *const u8, n: usize) -> PrescanRes
         }
     }
     if nan {
-        return r;
+        return Ok(r);
     }
     r.descents = desc;
     r.ascents = asc;
@@ -929,7 +982,7 @@ pub unsafe fn prescan_avx2<const KIND: u8>(p: *const u8, n: usize) -> PrescanRes
     } else {
         Shape::Unordered
     };
-    r
+    Ok(r)
 }
 
 #[cfg(test)]

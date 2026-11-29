@@ -15,7 +15,7 @@ use super::{INSERTION_MAX, SAMPLE, SPLIT_MIN, Scratch};
 use crate::radix::{FullKey, KeyFn, MAX_PASSES, PextKeySoft, ShiftKey, SubKey, live_passes, make_plan, prefix_sums, radix_passes};
 #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
 use crate::view::SimdKind;
-use crate::view::{AllocError, Arr, Elem, Hooks, RadixKey, Stat, copy_forward, floor_log2, highest_bit, insertion_sort};
+use crate::view::{Arr, Elem, Halt, Hooks, Poll, RadixKey, Stat, copy_forward, floor_log2, highest_bit, insertion_sort};
 
 /// What a strided sample of the range says: the median (the split pivot),
 /// the sampled varying-bit mask and key range, and whether the sampled keys
@@ -114,12 +114,14 @@ fn dict_pick<T: Elem>(keys: &[u64], d: usize) -> Option<u64> {
 /// Deterministic (no RNG), O(sample). For chunked keys the sample is taken
 /// on the current chunk. If the median key repeats in the sample, the
 /// distinct sampled keys are counted and, if there are few, a dictionary
-/// hash is prepared for them.
-pub fn pick_pivot<V: Arr>(a: V, n: usize, chunk: i32, info: &mut Pivot) -> V::T {
+/// hash is prepared for them. One indivisible step of the stop budget: the
+/// sample is at most `SAMPLE` elements.
+pub fn pick_pivot<V: Arr>(a: V, n: usize, chunk: i32, info: &mut Pivot) -> Result<V::T, Halt> {
     let mut k = n >> 5;
     if k > SAMPLE {
         k = SAMPLE;
     }
+    a.stop().step(k)?;
     let mut smp = [V::T::default(); SAMPLE];
     let mut keys = [0u64; SAMPLE];
     let stride = n / k;
@@ -183,7 +185,7 @@ pub fn pick_pivot<V: Arr>(a: V, n: usize, chunk: i32, info: &mut Pivot) -> V::T 
             }
         }
     }
-    pivot
+    Ok(pivot)
 }
 
 /// Stable two-way split of a[0,n) by key >= pivot key. One side is
@@ -198,13 +200,18 @@ pub fn pick_pivot<V: Arr>(a: V, n: usize, chunk: i32, info: &mut Pivot) -> V::T 
 /// direction, which is guaranteed to fit. On success the buffered side stays
 /// in buf and n_ge is set. When `mask` is given, the OR of (key XOR key0)
 /// over all elements is accumulated into it.
-pub fn split_forward_scalar<V: Arr>(a: V, buf: V, n: usize, cap: usize, pk: u64, chunk: i32, n_ge: &mut usize, mask: Option<&mut u64>) -> bool {
+pub fn split_forward_scalar<V: Arr>(a: V, buf: V, n: usize, cap: usize, pk: u64, chunk: i32, n_ge: &mut usize, mask: Option<&mut u64>) -> Result<bool, Halt> {
     let pk = <V::T as Elem>::Key::from_u64(pk);
     let k0 = V::key(a.get(0), chunk);
     let mut m = <V::T as Elem>::Key::ZERO;
     let (mut w, mut b, mut i) = (0usize, 0usize, 0usize);
+    let stop = a.stop();
+    let mut paid = 0usize; // the elements the stop budget has covered
     if V::H::COUNTED {
         while i < n {
+            if V::P::ACTIVE && i >= paid {
+                paid = stop.span(i, n)?;
+            }
             let e = a.get(i);
             let k = V::key(e, chunk);
             m = m | (k ^ k0);
@@ -226,9 +233,12 @@ pub fn split_forward_scalar<V: Arr>(a: V, buf: V, n: usize, cap: usize, pk: u64,
         let src = a.data() as *const V::T;
         while i < n {
             // A stretch with enough buffer room for every element of it.
-            let end = n.min(i + (cap - b));
+            let mut end = n.min(i + (cap - b));
             if end == i {
                 break;
+            }
+            if V::P::ACTIVE {
+                end = stop.span(i, end)?;
             }
             while i < end {
                 // SAFETY: i < n; w <= i (own slot or dead space); b < cap.
@@ -249,6 +259,9 @@ pub fn split_forward_scalar<V: Arr>(a: V, buf: V, n: usize, cap: usize, pk: u64,
         // the split overflows where the counted loop does, on a buffered
         // element.
         while i < n {
+            if V::P::ACTIVE && i >= paid {
+                paid = stop.span(i, n)?;
+            }
             // SAFETY: i < n; w <= i.
             unsafe {
                 let e = *src.add(i);
@@ -268,20 +281,25 @@ pub fn split_forward_scalar<V: Arr>(a: V, buf: V, n: usize, cap: usize, pk: u64,
     }
     if i < n {
         // overflow: fold the buffer back into the gap a[w, i)
-        copy_forward(buf, 0, a, w, b);
-        return false;
+        copy_forward(buf, 0, a, w, b)?;
+        return Ok(false);
     }
     *n_ge = b; // the >= side lives in buf[0, n_ge)
-    true
+    Ok(true)
 }
 /// The backward split: the < side goes to the buffer, from its back.
-pub fn split_backward_scalar<V: Arr>(a: V, buf: V, n: usize, cap: usize, pk: u64, chunk: i32, n_ge: &mut usize, mask: Option<&mut u64>) -> bool {
+pub fn split_backward_scalar<V: Arr>(a: V, buf: V, n: usize, cap: usize, pk: u64, chunk: i32, n_ge: &mut usize, mask: Option<&mut u64>) -> Result<bool, Halt> {
     let pk = <V::T as Elem>::Key::from_u64(pk);
     let k0 = V::key(a.get(0), chunk);
     let mut m = <V::T as Elem>::Key::ZERO;
     let (mut w, mut b, mut i) = (n, cap, n);
+    let stop = a.stop();
+    let mut paid = n; // the elements from here on are covered by the stop budget
     if V::H::COUNTED {
         while i > 0 {
+            if V::P::ACTIVE && i <= paid {
+                paid = stop.span_back(0, i)?;
+            }
             let e = a.get(i - 1);
             let k = V::key(e, chunk);
             m = m | (k ^ k0);
@@ -302,9 +320,12 @@ pub fn split_backward_scalar<V: Arr>(a: V, buf: V, n: usize, cap: usize, pk: u64
         let pb = buf.data();
         let src = a.data() as *const V::T;
         while i > 0 {
-            let begin = if i > b { i - b } else { 0 };
+            let mut begin = if i > b { i - b } else { 0 };
             if begin == i {
                 break;
+            }
+            if V::P::ACTIVE {
+                begin = stop.span_back(begin, i)?;
             }
             while i > begin {
                 i -= 1;
@@ -324,6 +345,9 @@ pub fn split_backward_scalar<V: Arr>(a: V, buf: V, n: usize, cap: usize, pk: u64
         // The buffer is full: the rest still fits while it is kept, as in
         // the counted loop.
         while i > 0 {
+            if V::P::ACTIVE && i <= paid {
+                paid = stop.span_back(0, i)?;
+            }
             // SAFETY: i - 1 < n; w - 1 >= i - 1.
             unsafe {
                 let e = *src.add(i - 1);
@@ -343,15 +367,15 @@ pub fn split_backward_scalar<V: Arr>(a: V, buf: V, n: usize, cap: usize, pk: u64
     }
     if i > 0 {
         // overflow: fold the buffer back into the gap a[i, w)
-        copy_forward(buf, b, a, i, cap - b);
-        return false;
+        copy_forward(buf, b, a, i, cap - b)?;
+        return Ok(false);
     }
     *n_ge = n - w; // the < side lives in buf[cap - n_lt, cap)
-    true
+    Ok(true)
 }
 /// The forward split, vectorised where the element type allows it.
 #[inline]
-pub fn split_forward<V: Arr>(a: V, buf: V, n: usize, cap: usize, pivot: V::T, chunk: i32, n_ge: &mut usize, mask: Option<&mut u64>) -> bool {
+pub fn split_forward<V: Arr>(a: V, buf: V, n: usize, cap: usize, pivot: V::T, chunk: i32, n_ge: &mut usize, mask: Option<&mut u64>) -> Result<bool, Halt> {
     #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
     {
         if !<V::H as Hooks>::COUNTED && <V::T as Elem>::SIMD != SimdKind::None && chunk == 0 && crate::cpu::have_avx2() {
@@ -571,10 +595,26 @@ impl LevelTables {
 /// # Safety
 /// `s` holds n elements, `d` room for them at the bucket positions; `wc` is
 /// a 64-byte aligned buffer of B lines; `fill` and `cap` have B entries.
+/// A stop between stretches leaves the scatter half done (the caller drops
+/// the records); the store fence runs either way.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn wc_scatter<T: Elem, F: Fn(T) -> u64>(s: *const T, d: *mut T, n: usize, key: F, shift: u32, dmask: u32, pos: *mut u32, b_count: usize, wc: *mut u8, fill: *mut u8, cap: *mut u8) {
+unsafe fn wc_scatter<T: Elem, F: Fn(T) -> u64, P: Poll>(
+    s: *const T,
+    d: *mut T,
+    n: usize,
+    key: F,
+    shift: u32,
+    dmask: u32,
+    pos: *mut u32,
+    b_count: usize,
+    wc: *mut u8,
+    fill: *mut u8,
+    cap: *mut u8,
+    stop: P,
+) -> Result<(), Halt> {
     let l = WC_LINE / core::mem::size_of::<T>();
+    let mut halted = Ok(());
     // SAFETY: all indices are below the counts the caller guarantees.
     unsafe {
         for b in 0..b_count {
@@ -583,44 +623,58 @@ unsafe fn wc_scatter<T: Elem, F: Fn(T) -> u64>(s: *const T, d: *mut T, n: usize,
             let head = ((WC_LINE - off) & (WC_LINE - 1)) / core::mem::size_of::<T>();
             *cap.add(b) = if head == 0 { l } else { head } as u8;
         }
-        for i in 0..n {
-            let e = *s.add(i);
-            let b = ((key(e) >> shift) as u32 & dmask) as usize;
-            let line = wc.add(b * WC_LINE) as *mut T;
-            let mut f = *fill.add(b) as usize;
-            *line.add(f) = e;
-            f += 1;
-            if f == *cap.add(b) as usize {
-                let out = d.add(*pos.add(b) as usize);
-                if f == l {
-                    #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
-                    {
-                        use core::arch::x86_64::{__m128i, _mm_load_si128, _mm_stream_si128};
-                        for k in 0..WC_LINE / 16 {
-                            _mm_stream_si128((out as *mut __m128i).add(k), _mm_load_si128((line as *const __m128i).add(k)));
-                        }
-                    }
-                    #[cfg(not(all(target_arch = "x86_64", not(brainsort_no_simd))))]
-                    core::ptr::copy_nonoverlapping(line as *const u8, out as *mut u8, WC_LINE);
-                } else {
-                    core::ptr::copy_nonoverlapping(line as *const u8, out as *mut u8, f * core::mem::size_of::<T>());
+        let mut i0 = 0;
+        while i0 < n {
+            let end = match stop.span(i0, n) {
+                Ok(end) => end,
+                Err(h) => {
+                    halted = Err(h);
+                    break;
                 }
-                *pos.add(b) += f as u32;
-                *cap.add(b) = l as u8;
-                f = 0;
+            };
+            for i in i0..end {
+                let e = *s.add(i);
+                let b = ((key(e) >> shift) as u32 & dmask) as usize;
+                let line = wc.add(b * WC_LINE) as *mut T;
+                let mut f = *fill.add(b) as usize;
+                *line.add(f) = e;
+                f += 1;
+                if f == *cap.add(b) as usize {
+                    let out = d.add(*pos.add(b) as usize);
+                    if f == l {
+                        #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
+                        {
+                            use core::arch::x86_64::{__m128i, _mm_load_si128, _mm_stream_si128};
+                            for k in 0..WC_LINE / 16 {
+                                _mm_stream_si128((out as *mut __m128i).add(k), _mm_load_si128((line as *const __m128i).add(k)));
+                            }
+                        }
+                        #[cfg(not(all(target_arch = "x86_64", not(brainsort_no_simd))))]
+                        core::ptr::copy_nonoverlapping(line as *const u8, out as *mut u8, WC_LINE);
+                    } else {
+                        core::ptr::copy_nonoverlapping(line as *const u8, out as *mut u8, f * core::mem::size_of::<T>());
+                    }
+                    *pos.add(b) += f as u32;
+                    *cap.add(b) = l as u8;
+                    f = 0;
+                }
+                *fill.add(b) = f as u8;
             }
-            *fill.add(b) = f as u8;
+            i0 = end;
         }
-        for b in 0..b_count {
-            let f = *fill.add(b) as usize;
-            if f != 0 {
-                core::ptr::copy_nonoverlapping(wc.add(b * WC_LINE), d.add(*pos.add(b) as usize) as *mut u8, f * core::mem::size_of::<T>());
-                *pos.add(b) += f as u32;
+        if halted.is_ok() {
+            for b in 0..b_count {
+                let f = *fill.add(b) as usize;
+                if f != 0 {
+                    core::ptr::copy_nonoverlapping(wc.add(b * WC_LINE), d.add(*pos.add(b) as usize) as *mut u8, f * core::mem::size_of::<T>());
+                    *pos.add(b) += f as u32;
+                }
             }
         }
         #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
         core::arch::x86_64::_mm_sfence();
     }
+    halted
 }
 
 /// Scatter s[0,m) into d by one digit, with pos[] the bucket starts (ends
@@ -631,7 +685,7 @@ unsafe fn wc_scatter<T: Elem, F: Fn(T) -> u64>(s: *const T, d: *mut T, n: usize,
 /// `pos` has `b_count` entries whose values are valid positions in `d`.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn msd_scatter<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, key: F, shift: u32, dmask: u32, pos: *mut u32, b_count: usize, scratch: &mut Scratch<V>) -> Result<(), AllocError> {
+unsafe fn msd_scatter<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, key: F, shift: u32, dmask: u32, pos: *mut u32, b_count: usize, scratch: &mut Scratch<V>) -> Result<(), Halt> {
     if V::H::COUNTED {
         V::H::stat(Stat::RadixPasses, 1);
     }
@@ -642,22 +696,26 @@ unsafe fn msd_scatter<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, key: F, shift: 
             let buf = raw.add((WC_LINE - (raw as usize & (WC_LINE - 1))) & (WC_LINE - 1));
             let fill = buf.add(b_count * WC_LINE);
             let cap = fill.add(b_count);
-            wc_scatter::<V::T, _>(s.data() as *const V::T, d.data(), m, |e| key.key(e).to_u64(), shift, dmask, pos, b_count, buf, fill, cap);
+            return wc_scatter::<V::T, _, V::P>(s.data() as *const V::T, d.data(), m, |e| key.key(e).to_u64(), shift, dmask, pos, b_count, buf, fill, cap, s.stop());
         }
-        return Ok(());
     }
-    for i in 0..m {
-        let e = s.get(i);
-        let b = (key.key(e) >> shift).as_u32() & dmask;
-        if V::H::COUNTED {
-            V::H::on_table_rw(pos.wrapping_add(b as usize) as *const u8, 4);
+    let mut i0 = 0;
+    while i0 < m {
+        let end = s.stop().span(i0, m)?;
+        for i in i0..end {
+            let e = s.get(i);
+            let b = (key.key(e) >> shift).as_u32() & dmask;
+            if V::H::COUNTED {
+                V::H::on_table_rw(pos.wrapping_add(b as usize) as *const u8, 4);
+            }
+            // SAFETY: b < b_count.
+            unsafe {
+                let slot = pos.add(b as usize);
+                d.set(*slot as usize, e);
+                *slot += 1;
+            }
         }
-        // SAFETY: b < b_count.
-        unsafe {
-            let slot = pos.add(b as usize);
-            d.set(*slot as usize, e);
-            *slot += 1;
-        }
+        i0 = end;
     }
     Ok(())
 }
@@ -673,18 +731,19 @@ unsafe fn msd_scatter<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, key: F, shift: 
 /// `tabs` holds `MAX_LEVELS + 2` tables of `tabs.width` entries.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-unsafe fn level_run<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, mask: u64, key: F, result_in_s: bool, tabs: LevelTables, level: usize, scratch: &mut Scratch<V>) -> Result<(), AllocError> {
+unsafe fn level_run<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, mask: u64, key: F, result_in_s: bool, tabs: LevelTables, level: usize, scratch: &mut Scratch<V>) -> Result<(), Halt> {
     type K<V> = <<V as Arr>::T as Elem>::Key;
+    let stop = s.stop();
     if m < 2 || mask == 0 {
         if !result_in_s {
-            copy_forward(s, 0, d, 0, m);
+            copy_forward(s, 0, d, 0, m)?;
         }
         return Ok(());
     }
     if m <= INSERTION_MAX {
-        insertion_sort(s, 0, m);
+        insertion_sort(s, 0, m)?;
         if !result_in_s {
-            copy_forward(s, 0, d, 0, m);
+            copy_forward(s, 0, d, 0, m)?;
         }
         return Ok(());
     }
@@ -697,6 +756,7 @@ unsafe fn level_run<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, mask: u64, key: F
         let shift = bits - w;
         let dmask = (1u32 << w) - 1;
         let b_count = 1usize << w;
+        stop.step(b_count)?;
         // SAFETY: the tables have tabs.width >= B entries.
         unsafe { core::ptr::write_bytes(tab[0], 0, b_count) };
         if V::H::COUNTED {
@@ -704,19 +764,25 @@ unsafe fn level_run<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, mask: u64, key: F
         }
         let k0 = key.key(s.get(0));
         let mut xm = K::<V>::ZERO;
-        for i in 0..m {
-            let u = key.key(s.get(i));
-            let dg = (u >> shift).as_u32() & dmask;
-            xm = xm | (u ^ k0);
-            if V::H::COUNTED {
-                V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+        let mut i0 = 0;
+        while i0 < m {
+            let end = stop.span(i0, m)?;
+            for i in i0..end {
+                let u = key.key(s.get(i));
+                let dg = (u >> shift).as_u32() & dmask;
+                xm = xm | (u ^ k0);
+                if V::H::COUNTED {
+                    V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+                }
+                // SAFETY: dg < B.
+                unsafe { *tab[0].add(dg as usize) += 1 };
             }
-            // SAFETY: dg < B.
-            unsafe { *tab[0].add(dg as usize) += 1 };
+            i0 = end;
         }
         if V::H::COUNTED {
             V::H::on_table_sweep(tab[0] as *const u8, b_count, 4, true, true);
         }
+        stop.step(b_count)?;
         prefix_sums(tab[0], b_count);
         // SAFETY: the prefix sums are valid positions in d.
         unsafe { msd_scatter(s, d, m, key, shift, dmask, tab[0], b_count, scratch)? };
@@ -744,7 +810,7 @@ unsafe fn level_run<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, mask: u64, key: F
     let mut live = live_passes(&plan, mask, &mut order);
     if live == 0 {
         if !result_in_s {
-            copy_forward(s, 0, d, 0, m);
+            copy_forward(s, 0, d, 0, m)?;
         }
         return Ok(());
     }
@@ -752,6 +818,7 @@ unsafe fn level_run<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, mask: u64, key: F
     let mut p0 = order[0];
     let mut shift = plan.shift[p0];
     let mut dmask = (1u32 << plan.bits[p0]) - 1;
+    stop.step(w)?;
     // SAFETY: the tables have tabs.width >= W entries.
     unsafe { core::ptr::write_bytes(tab[0], 0, w) };
     if V::H::COUNTED {
@@ -759,21 +826,26 @@ unsafe fn level_run<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, mask: u64, key: F
     }
     let k0 = key.key(s.get(0));
     let mut xm = K::<V>::ZERO;
-    for i in 0..m {
-        let u = key.key(s.get(i));
-        let dg = (u >> shift).as_u32() & dmask;
-        xm = xm | (u ^ k0);
-        if V::H::COUNTED {
-            V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+    let mut i0 = 0;
+    while i0 < m {
+        let end = stop.span(i0, m)?;
+        for i in i0..end {
+            let u = key.key(s.get(i));
+            let dg = (u >> shift).as_u32() & dmask;
+            xm = xm | (u ^ k0);
+            if V::H::COUNTED {
+                V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+            }
+            // SAFETY: dg < W.
+            unsafe { *tab[0].add(dg as usize) += 1 };
         }
-        // SAFETY: dg < W.
-        unsafe { *tab[0].add(dg as usize) += 1 };
+        i0 = end;
     }
     if xm.to_u64() != mask {
         live = live_passes(&plan, xm.to_u64(), &mut order);
         if live == 0 {
             if !result_in_s {
-                copy_forward(s, 0, d, 0, m);
+                copy_forward(s, 0, d, 0, m)?;
             }
             return Ok(());
         }
@@ -781,18 +853,24 @@ unsafe fn level_run<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, mask: u64, key: F
             p0 = order[0];
             shift = plan.shift[p0];
             dmask = (1u32 << plan.bits[p0]) - 1;
+            stop.step(w)?;
             // SAFETY: as above.
             unsafe { core::ptr::write_bytes(tab[0], 0, w) };
             if V::H::COUNTED {
                 V::H::on_table_sweep(tab[0] as *const u8, w, 4, false, true);
             }
-            for i in 0..m {
-                let dg = (key.key(s.get(i)) >> shift).as_u32() & dmask;
-                if V::H::COUNTED {
-                    V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+            let mut i0 = 0;
+            while i0 < m {
+                let end = stop.span(i0, m)?;
+                for i in i0..end {
+                    let dg = (key.key(s.get(i)) >> shift).as_u32() & dmask;
+                    if V::H::COUNTED {
+                        V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+                    }
+                    // SAFETY: dg < W.
+                    unsafe { *tab[0].add(dg as usize) += 1 };
                 }
-                // SAFETY: dg < W.
-                unsafe { *tab[0].add(dg as usize) += 1 };
+                i0 = end;
             }
         }
     }
@@ -800,7 +878,7 @@ unsafe fn level_run<V: Arr, F: KeyFn<V>>(s: V, d: V, m: usize, mask: u64, key: F
         V::H::stat(Stat::PassesSkipped, (plan.passes - live) as u64);
     }
     // SAFETY: two tables of W entries.
-    unsafe { radix_passes(s, d, m, &plan, key, &order, live, 0, tab, result_in_s, false) };
+    unsafe { radix_passes(s, d, m, &plan, key, &order, live, 0, tab, result_in_s, false)? };
     Ok(())
 }
 
@@ -828,15 +906,16 @@ pub fn radix_exec<V: Arr, F: KeyFn<V>>(
     xm_out: &mut u64,
     free: bool,
     ended_in_src: &mut bool,
-) -> Result<bool, AllocError> {
+) -> Result<bool, Halt> {
     type K<V> = <<V as Arr>::T as Elem>::Key;
     let kb = K::<V>::BITS;
+    let stop = src.stop();
     let plan = make_plan(plan_p.bits, plan_p.width);
     let mut order = [0usize; MAX_PASSES];
     let live = live_passes(&plan, domain_mask, &mut order);
     if live == 0 {
         if !free && !result_in_src {
-            copy_forward(src, 0, dst, 0, n);
+            copy_forward(src, 0, dst, 0, n)?;
         }
         *ended_in_src = free || result_in_src;
         return Ok(true);
@@ -869,6 +948,7 @@ pub fn radix_exec<V: Arr, F: KeyFn<V>>(
         let hs = scratch.hist(if live > 1 { 2 * width } else { width })?;
         tab = [hs.p, if live > 1 { hs.p.wrapping_add(width) } else { hs.p }];
     }
+    stop.step(w)?;
     // SAFETY: the arena has W entries.
     unsafe { core::ptr::write_bytes(tab[0], 0, w) };
     if V::H::COUNTED {
@@ -879,25 +959,35 @@ pub fn radix_exec<V: Arr, F: KeyFn<V>>(
     }
     let mut domain_xm = K::<V>::ZERO; // the exact mask in the plan's domain, measured when the buckets need it
     if plan_p.exact && !msd {
-        for i in 0..n {
-            let dg = (key.key(src.get(i)) >> shift).as_u32() & dmask;
-            if V::H::COUNTED {
-                V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+        let mut i0 = 0;
+        while i0 < n {
+            let end = stop.span(i0, n)?;
+            for i in i0..end {
+                let dg = (key.key(src.get(i)) >> shift).as_u32() & dmask;
+                if V::H::COUNTED {
+                    V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+                }
+                // SAFETY: dg < W.
+                unsafe { *tab[0].add(dg as usize) += 1 };
             }
-            // SAFETY: dg < W.
-            unsafe { *tab[0].add(dg as usize) += 1 };
+            i0 = end;
         }
     } else if plan_p.exact {
         let u0 = key.key(src.get(0));
-        for i in 0..n {
-            let u = key.key(src.get(i));
-            let dg = (u >> shift).as_u32() & dmask;
-            domain_xm = domain_xm | (u ^ u0);
-            if V::H::COUNTED {
-                V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+        let mut i0 = 0;
+        while i0 < n {
+            let end = stop.span(i0, n)?;
+            for i in i0..end {
+                let u = key.key(src.get(i));
+                let dg = (u >> shift).as_u32() & dmask;
+                domain_xm = domain_xm | (u ^ u0);
+                if V::H::COUNTED {
+                    V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+                }
+                // SAFETY: dg < W.
+                unsafe { *tab[0].add(dg as usize) += 1 };
             }
-            // SAFETY: dg < W.
-            unsafe { *tab[0].add(dg as usize) += 1 };
+            i0 = end;
         }
     } else {
         // The XOR mask check covers shift and pext (bits outside the plan
@@ -906,19 +996,24 @@ pub fn radix_exec<V: Arr, F: KeyFn<V>>(
         let u0 = key.raw(k0);
         let ovmask = if plan_p.kind == PlanKind::Sub && plan_p.bits < kb { K::<V>::MAX << plan_p.bits } else { K::<V>::ZERO };
         let (mut xm, mut ov) = (K::<V>::ZERO, K::<V>::ZERO);
-        for i in 0..n {
-            let e = src.get(i);
-            let kr = V::key(e, chunk);
-            let u = key.raw(kr);
-            xm = xm | (kr ^ k0);
-            ov = ov | (u & ovmask);
-            domain_xm = domain_xm | (u ^ u0);
-            let dg = (u >> shift).as_u32() & dmask;
-            if V::H::COUNTED {
-                V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+        let mut i0 = 0;
+        while i0 < n {
+            let end = stop.span(i0, n)?;
+            for i in i0..end {
+                let e = src.get(i);
+                let kr = V::key(e, chunk);
+                let u = key.raw(kr);
+                xm = xm | (kr ^ k0);
+                ov = ov | (u & ovmask);
+                domain_xm = domain_xm | (u ^ u0);
+                let dg = (u >> shift).as_u32() & dmask;
+                if V::H::COUNTED {
+                    V::H::on_table_rw(tab[0].wrapping_add(dg as usize) as *const u8, 4);
+                }
+                // SAFETY: dg < W.
+                unsafe { *tab[0].add(dg as usize) += 1 };
             }
-            // SAFETY: dg < W.
-            unsafe { *tab[0].add(dg as usize) += 1 };
+            i0 = end;
         }
         *xm_out = xm.to_u64();
         if (xm & !K::<V>::from_u64(plan_p.assumed)) != K::<V>::ZERO || ov != K::<V>::ZERO {
@@ -927,20 +1022,21 @@ pub fn radix_exec<V: Arr, F: KeyFn<V>>(
     }
     if !msd {
         // SAFETY: two tables of W entries.
-        *ended_in_src = unsafe { radix_passes(src, dst, n, &plan, key, &order, live, 0, tab, result_in_src, free) };
+        *ended_in_src = unsafe { radix_passes(src, dst, n, &plan, key, &order, live, 0, tab, result_in_src, free)? };
         return Ok(true);
     }
     let low = domain_xm.to_u64() & ((1u64 << shift) - 1);
     if V::H::COUNTED {
         V::H::on_table_sweep(tab[0] as *const u8, b_count, 4, true, true);
     }
+    stop.step(b_count)?;
     prefix_sums(tab[0], b_count);
     // SAFETY: the prefix sums are valid positions in dst.
     unsafe { msd_scatter(src, dst, n, key, shift, dmask, tab[0], b_count, scratch)? };
     if shift == 0 {
         // the digit covered every varying bit: the scatter sorted the part
         if !free && result_in_src {
-            copy_forward(dst, 0, src, 0, n);
+            copy_forward(dst, 0, src, 0, n)?;
         }
         *ended_in_src = !free && result_in_src;
         return Ok(true);
@@ -979,7 +1075,7 @@ pub fn radix_run<V: Arr>(
     xm_out: &mut u64,
     free: bool,
     ended_in_src: &mut bool,
-) -> Result<bool, AllocError> {
+) -> Result<bool, Halt> {
     type K<V> = <<V as Arr>::T as Elem>::Key;
     let kb = K::<V>::BITS;
     let all = !0u64;
@@ -1011,11 +1107,13 @@ pub fn radix_run<V: Arr>(
 /// distinct keys shared a bucket; xm_out then holds the exact XOR mask for
 /// the fallback.
 #[allow(clippy::too_many_arguments)]
-pub fn dict_sort<V: Arr>(src: V, dst: V, n: usize, chunk: i32, mul: u64, result_in_src: bool, hs: HistStore, xm_out: &mut u64, free: bool, ended_in_src: &mut bool) -> bool {
+pub fn dict_sort<V: Arr>(src: V, dst: V, n: usize, chunk: i32, mul: u64, result_in_src: bool, hs: HistStore, xm_out: &mut u64, free: bool, ended_in_src: &mut bool) -> Result<bool, Halt> {
     type K<V> = <<V as Arr>::T as Elem>::Key;
     let b_count = dict_buckets::<V::T>();
+    let stop = src.stop();
     let cnt = hs.p;
     let rep = hs.p.wrapping_add(b_count) as *mut K<V>;
+    stop.step(b_count)?;
     // SAFETY: hs has dict_entries entries: B counts then B keys.
     unsafe { core::ptr::write_bytes(cnt, 0, b_count) };
     if V::H::COUNTED {
@@ -1023,35 +1121,41 @@ pub fn dict_sort<V: Arr>(src: V, dst: V, n: usize, chunk: i32, mul: u64, result_
     }
     let k0 = V::key(src.get(0), chunk);
     let (mut xm, mut bad) = (K::<V>::ZERO, K::<V>::ZERO);
-    for i in 0..n {
-        let e = src.get(i);
-        let k = V::key(e, chunk);
-        let h = dict_bucket::<V::T>(k, mul) as usize;
-        if V::H::COUNTED {
-            V::H::on_table_rw(cnt.wrapping_add(h) as *const u8, 4);
-            V::H::on_table_rw(rep.wrapping_add(h) as *const u8, core::mem::size_of::<K<V>>());
-        }
-        // SAFETY: h < B.
-        unsafe {
-            let c = *cnt.add(h);
-            xm = xm | (k ^ k0);
-            if c == 0 {
-                *rep.add(h) = k; // first sight of this bucket: rare, predictable
-            } else {
-                bad = bad | (*rep.add(h) ^ k);
+    let mut i0 = 0;
+    while i0 < n {
+        let end = stop.span(i0, n)?;
+        for i in i0..end {
+            let e = src.get(i);
+            let k = V::key(e, chunk);
+            let h = dict_bucket::<V::T>(k, mul) as usize;
+            if V::H::COUNTED {
+                V::H::on_table_rw(cnt.wrapping_add(h) as *const u8, 4);
+                V::H::on_table_rw(rep.wrapping_add(h) as *const u8, core::mem::size_of::<K<V>>());
             }
-            *cnt.add(h) = c + 1;
+            // SAFETY: h < B.
+            unsafe {
+                let c = *cnt.add(h);
+                xm = xm | (k ^ k0);
+                if c == 0 {
+                    *rep.add(h) = k; // first sight of this bucket: rare, predictable
+                } else {
+                    bad = bad | (*rep.add(h) ^ k);
+                }
+                *cnt.add(h) = c + 1;
+            }
         }
+        i0 = end;
     }
     *xm_out = xm.to_u64();
     if bad != K::<V>::ZERO {
-        return false;
+        return Ok(false);
     }
     let mut occ = [0u32; 4096];
     let mut nocc = 0usize;
     if V::H::COUNTED {
         V::H::on_table_sweep(cnt as *const u8, b_count, 4, true, false);
     }
+    stop.step(b_count)?; // the occupied buckets: found, sorted and summed
     for h in 0..b_count {
         // SAFETY: h < B.
         if unsafe { *cnt.add(h) } != 0 {
@@ -1076,24 +1180,29 @@ pub fn dict_sort<V: Arr>(src: V, dst: V, n: usize, chunk: i32, mul: u64, result_
     if V::H::COUNTED {
         V::H::stat(Stat::RadixPasses, 1);
     }
-    for i in 0..n {
-        let e = src.get(i);
-        let h = dict_bucket::<V::T>(V::key(e, chunk), mul) as usize;
-        if V::H::COUNTED {
-            V::H::on_table_rw(cnt.wrapping_add(h) as *const u8, 4);
+    let mut i0 = 0;
+    while i0 < n {
+        let end = stop.span(i0, n)?;
+        for i in i0..end {
+            let e = src.get(i);
+            let h = dict_bucket::<V::T>(V::key(e, chunk), mul) as usize;
+            if V::H::COUNTED {
+                V::H::on_table_rw(cnt.wrapping_add(h) as *const u8, 4);
+            }
+            // SAFETY: h < B.
+            unsafe {
+                let slot = cnt.add(h);
+                dst.set(*slot as usize, e);
+                *slot += 1;
+            }
         }
-        // SAFETY: h < B.
-        unsafe {
-            let slot = cnt.add(h);
-            dst.set(*slot as usize, e);
-            *slot += 1;
-        }
+        i0 = end;
     }
     if !free && result_in_src {
-        copy_forward(dst, 0, src, 0, n);
+        copy_forward(dst, 0, src, 0, n)?;
     }
     *ended_in_src = !free && result_in_src;
-    true
+    Ok(true)
 }
 
 /// Radix sort of one part, src[0,n) with dst[0,n) as the other buffer, the
@@ -1121,23 +1230,24 @@ pub fn radix_part<V: Arr>(
     result_in_src: bool,
     free: bool,
     digit_bits: u32,
-) -> Result<bool, AllocError> {
+) -> Result<bool, Halt> {
     type K<V> = <<V as Arr>::T as Elem>::Key;
     let mut ended = true;
-    let done = |ended: &mut bool| {
+    let done = |ended: &mut bool| -> Result<(), Halt> {
         if !free && !result_in_src {
-            copy_forward(src, 0, dst, 0, n);
+            copy_forward(src, 0, dst, 0, n)?;
         }
         *ended = free || result_in_src;
+        Ok(())
     };
     if n < 2 {
-        done(&mut ended);
+        done(&mut ended)?;
         return Ok(ended);
     }
     let allow_pext = V::H::COUNTED || crate::cpu::have_bmi2();
     let mut p = choose_plan::<K<V>>(mask, mask_exact, have_range, rmin, rmax, n, max_digit, digit_bits, allow_pext);
     if p.bits == 0 {
-        done(&mut ended);
+        done(&mut ended)?;
         return Ok(ended);
     }
     let mut xm = 0u64;
@@ -1146,7 +1256,7 @@ pub fn radix_part<V: Arr>(
             V::H::stat(Stat::DictTries, 1);
         }
         let hs = scratch.hist(dict_entries::<V::T>())?;
-        if dict_sort(src, dst, n, chunk, info.dict_mul, result_in_src, hs, &mut xm, free, &mut ended) {
+        if dict_sort(src, dst, n, chunk, info.dict_mul, result_in_src, hs, &mut xm, free, &mut ended)? {
             if V::H::COUNTED {
                 V::H::stat(Stat::DictHits, 1);
             }
@@ -1156,7 +1266,7 @@ pub fn radix_part<V: Arr>(
         mask_exact = true;
         p = choose_plan::<K<V>>(mask, true, false, 0, 0, n, max_digit, digit_bits, allow_pext);
         if p.bits == 0 {
-            done(&mut ended);
+            done(&mut ended)?;
             return Ok(ended);
         }
     }
@@ -1169,7 +1279,7 @@ pub fn radix_part<V: Arr>(
     }
     p = choose_plan::<K<V>>(xm, true, false, 0, 0, n, max_digit, digit_bits, allow_pext); // exact: cannot fail
     if p.bits == 0 {
-        done(&mut ended);
+        done(&mut ended)?;
         return Ok(ended);
     }
     radix_run(src, dst, n, chunk, &p, xm, result_in_src, scratch, &mut xm, free, &mut ended)?;
@@ -1196,7 +1306,7 @@ pub fn sort_split_parts<V: Arr>(
     pk: u64,
     hi: u64,
     digit_bits: u32,
-) -> Result<(), AllocError> {
+) -> Result<(), Halt> {
     let n_lt = n - n_ge;
     let lt_max = if pk > 0 { pk - 1 } else { 0 }; // the < side lies in [lo, pk), the >= side in [pk, hi]
     if buf_holds_ge {
@@ -1230,14 +1340,14 @@ pub fn radix_route<V: Arr>(
     free: bool,
     ended_in_src: &mut bool,
     digit_bits: u32,
-) -> Result<(), AllocError> {
+) -> Result<(), Halt> {
     type K<V> = <<V as Arr>::T as Elem>::Key;
     *ended_in_src = true;
     let mut info = Pivot::default();
     let mut pivot = V::T::default();
     let mut have_pivot = false;
     if n >= SPLIT_MIN {
-        pivot = pick_pivot(a, n, *chunk, &mut info);
+        pivot = pick_pivot(a, n, *chunk, &mut info)?;
         have_pivot = true;
     }
     if <V::T as Elem>::CHUNKED {
@@ -1246,7 +1356,7 @@ pub fn radix_route<V: Arr>(
         // order). The sample tells cheaply whether that is likely; the full
         // pass confirms.
         if !mask_known && (!have_pivot || info.all_equal) {
-            mask = compute_mask(a, n, *chunk);
+            mask = compute_mask(a, n, *chunk)?;
             mask_known = true;
         }
         if mask_known {
@@ -1258,13 +1368,13 @@ pub fn radix_route<V: Arr>(
                     break;
                 }
                 *chunk += 1;
-                mask = compute_mask(a, n, *chunk);
+                mask = compute_mask(a, n, *chunk)?;
             }
             if mask == 0 {
                 return Ok(());
             }
             if have_pivot && *chunk != chunk0 {
-                pivot = pick_pivot(a, n, *chunk, &mut info); // re-sample on the new chunk
+                pivot = pick_pivot(a, n, *chunk, &mut info)?; // re-sample on the new chunk
             }
         }
     }
@@ -1309,20 +1419,20 @@ pub fn radix_route<V: Arr>(
         {
             if info.n_ge * 16 <= info.n_sample * 9 {
                 // >= side not clearly larger: forward (vectorised)
-                buf_holds_ge = split_forward(a, buf, n, cap, pivot, *chunk, &mut n_ge, mp(mask_known, &mut local_mask));
+                buf_holds_ge = split_forward(a, buf, n, cap, pivot, *chunk, &mut n_ge, mp(mask_known, &mut local_mask))?;
                 if !buf_holds_ge {
                     if V::H::COUNTED {
                         V::H::stat(Stat::SplitRetries, 1);
                     }
-                    split_backward_scalar(a, buf, n, cap, pk, *chunk, &mut n_ge, mp(mask_known, &mut local_mask));
+                    split_backward_scalar(a, buf, n, cap, pk, *chunk, &mut n_ge, mp(mask_known, &mut local_mask))?;
                 }
             } else {
-                buf_holds_ge = !split_backward_scalar(a, buf, n, cap, pk, *chunk, &mut n_ge, mp(mask_known, &mut local_mask));
+                buf_holds_ge = !split_backward_scalar(a, buf, n, cap, pk, *chunk, &mut n_ge, mp(mask_known, &mut local_mask))?;
                 if buf_holds_ge {
                     if V::H::COUNTED {
                         V::H::stat(Stat::SplitRetries, 1);
                     }
-                    split_forward(a, buf, n, cap, pivot, *chunk, &mut n_ge, mp(mask_known, &mut local_mask));
+                    split_forward(a, buf, n, cap, pivot, *chunk, &mut n_ge, mp(mask_known, &mut local_mask))?;
                 }
             }
         }

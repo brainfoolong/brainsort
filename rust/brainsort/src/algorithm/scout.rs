@@ -3,7 +3,7 @@
 //! the monotone runs (timsort's definition) with their exact bounds while
 //! there are at most four of them. It decides the route.
 use super::{COMMIT_BLOCK, MAX_RUNS};
-use crate::view::{Arr, Elem, RadixKey};
+use crate::view::{Arr, Elem, Halt, Poll, RadixKey};
 
 /// What the scout pass found.
 #[derive(Clone, Copy, Debug)]
@@ -82,7 +82,7 @@ pub fn finish_runs(r: &mut ScoutResult, n: usize) {
 /// Scalar scout pass (also the counted path: every read and compare
 /// tallied). One three-way compare per element, starting at the
 /// shared-prefix offset.
-pub fn scout_scalar<V: Arr>(a: V, n: usize, chunk: i32) -> ScoutResult {
+pub fn scout_scalar<V: Arr>(a: V, n: usize, chunk: i32) -> Result<ScoutResult, Halt> {
     let mut r = ScoutResult::default();
     let mut prev = a.get(0);
     let k0 = V::key(prev, chunk).to_u64();
@@ -91,33 +91,38 @@ pub fn scout_scalar<V: Arr>(a: V, n: usize, chunk: i32) -> ScoutResult {
     // at each commit check and at the end.
     let (mut desc, mut asc) = (0usize, 0usize);
     let mut mask = 0u64;
-    for i in 1..n {
-        let cur = a.get(i);
-        if !<V::T as Elem>::CHUNKED {
-            mask |= V::key(cur, chunk).to_u64() ^ k0; // cheap for fixed keys
-        }
-        let c = a.compare_from(cur, prev, chunk);
-        // Only a pair that could end the current run (or start one) goes to
-        // the tracker: on monotone data this test is all the tracking costs.
-        // Equal pairs take one branch and nothing else, as they always did.
-        if c != 0 {
-            desc += (c < 0) as usize;
-            asc += (c > 0) as usize;
-            if r.tracking && (r.cur_dir == 0 || (c < 0) != (r.cur_dir < 0)) {
-                track_pair(&mut r, c, i);
+    let mut i = 1;
+    while i < n {
+        let end = a.stop().span(i, n)?;
+        while i < end {
+            let cur = a.get(i);
+            if !<V::T as Elem>::CHUNKED {
+                mask |= V::key(cur, chunk).to_u64() ^ k0; // cheap for fixed keys
             }
-        } else if r.tracking && r.cur_dir <= 0 {
-            track_pair(&mut r, 0, i);
-        }
-        prev = cur;
-        if i & (COMMIT_BLOCK - 1) == 0 {
-            r.descents = desc;
-            r.ascents = asc;
-            if commit_now(&r, i) {
-                r.mask = mask;
-                r.committed = true;
-                return r;
+            let c = a.compare_from(cur, prev, chunk);
+            // Only a pair that could end the current run (or start one) goes to
+            // the tracker: on monotone data this test is all the tracking costs.
+            // Equal pairs take one branch and nothing else, as they always did.
+            if c != 0 {
+                desc += (c < 0) as usize;
+                asc += (c > 0) as usize;
+                if r.tracking && (r.cur_dir == 0 || (c < 0) != (r.cur_dir < 0)) {
+                    track_pair(&mut r, c, i);
+                }
+            } else if r.tracking && r.cur_dir <= 0 {
+                track_pair(&mut r, 0, i);
             }
+            prev = cur;
+            if i & (COMMIT_BLOCK - 1) == 0 {
+                r.descents = desc;
+                r.ascents = asc;
+                if commit_now(&r, i) {
+                    r.mask = mask;
+                    r.committed = true;
+                    return Ok(r);
+                }
+            }
+            i += 1;
         }
     }
     r.descents = desc;
@@ -125,17 +130,22 @@ pub fn scout_scalar<V: Arr>(a: V, n: usize, chunk: i32) -> ScoutResult {
     r.mask = mask;
     r.has_mask = !<V::T as Elem>::CHUNKED;
     finish_runs(&mut r, n);
-    r
+    Ok(r)
 }
 
 /// The varying-bit mask alone, for chunked keys that reach the radix route.
-pub fn compute_mask<V: Arr>(a: V, n: usize, chunk: i32) -> u64 {
+pub fn compute_mask<V: Arr>(a: V, n: usize, chunk: i32) -> Result<u64, Halt> {
     let k0 = V::key(a.get(0), chunk).to_u64();
     let mut mask = 0u64;
-    for i in 1..n {
-        mask |= V::key(a.get(i), chunk).to_u64() ^ k0;
+    let mut i = 1;
+    while i < n {
+        let end = a.stop().span(i, n)?;
+        for j in i..end {
+            mask |= V::key(a.get(j), chunk).to_u64() ^ k0;
+        }
+        i = end;
     }
-    mask
+    Ok(mask)
 }
 
 /// Scalar tail shared by the vector scouts.
@@ -170,15 +180,15 @@ pub fn scout_tail<T: Elem>(r: &mut ScoutResult, p: *const T, mut i: usize, n: us
 
 /// The scout pass with the vector kernel where the element type allows it.
 #[inline]
-pub fn scout<V: Arr>(a: V, n: usize, chunk: i32) -> ScoutResult {
+pub fn scout<V: Arr>(a: V, n: usize, chunk: i32) -> Result<ScoutResult, Halt> {
     #[cfg(all(target_arch = "x86_64", not(brainsort_no_simd)))]
     {
         use crate::view::{Hooks, SimdKind};
         if !<V::H as Hooks>::COUNTED && <V::T as Elem>::SIMD != SimdKind::None && chunk == 0 && crate::cpu::have_avx2() {
             // SAFETY: AVX2 was detected; the view holds n elements.
-            let mut r = unsafe { crate::simd::x86::scout_avx2::<V::T>(a.data() as *const V::T, n) };
+            let mut r = unsafe { crate::simd::x86::scout_avx2::<V::T, V::P>(a.data() as *const V::T, n, a.stop())? };
             r.has_mask = !r.committed;
-            return r;
+            return Ok(r);
         }
     }
     scout_scalar(a, n, chunk)
