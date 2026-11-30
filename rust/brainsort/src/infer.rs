@@ -269,7 +269,7 @@ fn sort_verified<T: PlainBytes, A: Alloc, R: Record, F: FnMut(&T, &T) -> Orderin
         let fix_class = |out: &mut [T], s: usize, e: usize| -> Result<(), Halt> {
             let run = core::slice::from_raw_parts_mut(rec.add(s), e - s);
             if S::ACTIVE {
-                crate::compsort::sort_until::<R, A, _, S>(run, &mut |a, b| a.index().cmp(&b.index()), stop)?;
+                stop.merge_sort::<R, A, _>(run, &mut |a, b| a.index().cmp(&b.index()))?;
             } else {
                 run.sort_unstable_by_key(|r| r.index());
             }

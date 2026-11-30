@@ -20,7 +20,8 @@
 //! itself. So between two asks there are at most `STOP_BLOCK` units of work
 //! plus the excess of one indivisible step, and the check costs about one
 //! call per `STOP_BLOCK` units.
-use crate::view::AllocError;
+use crate::view::{Alloc, AllocError};
+use core::cmp::Ordering;
 use core::fmt;
 
 /// Units of work between two calls of [`Stop::stopped`]: an element
@@ -116,6 +117,11 @@ pub trait Poll: Copy {
     /// Gives back units taken ahead and not used, before work that asks
     /// the budget itself.
     fn refund(self, units: usize);
+    /// The comparison sort of a sort that can be stopped (the crate's merge
+    /// sort, `compsort::sort_until`). Reached only when `ACTIVE`: a method,
+    /// so that the sorts that cannot be stopped do not instantiate it in an
+    /// unoptimised build, where a branch on `ACTIVE` is not pruned.
+    fn merge_sort<T, A: Alloc, F: FnMut(&T, &T) -> Ordering>(self, v: &mut [T], cmp: &mut F) -> Result<(), Halt>;
 }
 
 /// The sorts that cannot be stopped: no budget, no check.
@@ -137,6 +143,9 @@ impl Poll for NoPoll {
     }
     #[inline(always)]
     fn refund(self, _units: usize) {}
+    fn merge_sort<T, A: Alloc, F: FnMut(&T, &T) -> Ordering>(self, _v: &mut [T], _cmp: &mut F) -> Result<(), Halt> {
+        unreachable!("the sorts that cannot be stopped keep the standard library's sort")
+    }
 }
 
 /// The caller's check and the budget left before it is asked again.
@@ -206,6 +215,9 @@ impl<S: Stop> Poll for PollRef<S> {
         // SAFETY: as span.
         let p = unsafe { &mut *self.0 };
         p.left = (p.left + units).min(STOP_BLOCK);
+    }
+    fn merge_sort<T, A: Alloc, F: FnMut(&T, &T) -> Ordering>(self, v: &mut [T], cmp: &mut F) -> Result<(), Halt> {
+        crate::compsort::sort_until::<T, A, F, Self>(v, cmp, self)
     }
 }
 

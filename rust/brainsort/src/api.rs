@@ -1149,7 +1149,7 @@ pub fn sort_by_key_with<T, P: Proj<T>, A: Alloc, S: Poll>(v: &mut [T], mut proj:
         }
     }
     if S::ACTIVE {
-        return crate::compsort::sort_until::<T, A, _, S>(v, &mut |a, b| proj.hold(a).cmp_key(&proj.hold(b)), stop);
+        return stop.merge_sort::<T, A, _>(v, &mut |a, b| proj.hold(a).cmp_key(&proj.hold(b)));
     }
     v.sort_by(|a, b| proj.hold(a).cmp_key(&proj.hold(b)));
     Ok(())
@@ -1228,7 +1228,7 @@ pub fn comparison_sort<T, A: Alloc, F: FnMut(&T, &T) -> Ordering>(v: &mut [T], c
 /// be stopped, so a sort that can be gets the merge sort of compsort.rs.
 pub fn comparison_sort_with<T, A: Alloc, F: FnMut(&T, &T) -> Ordering, S: Poll>(v: &mut [T], cmp: &mut F, stop: S) -> Result<(), Halt> {
     if S::ACTIVE {
-        return crate::compsort::sort_until::<T, A, _, S>(v, cmp, stop);
+        return stop.merge_sort::<T, A, _>(v, cmp);
     }
     if !crate::compsort::merge_natural_runs::<T, A, _>(v, &mut |a, b| cmp(a, b) == Ordering::Less) {
         v.sort_by(|a, b| cmp(a, b));

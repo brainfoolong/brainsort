@@ -195,7 +195,7 @@ fn restore_from<V: Arr>(a: V, disp: &mut DispBuf<V>, nd: usize, nk: usize, scann
     let mut gap = Gap { a, disp, idx: idx.as_ptr(), k: nk, t: nd, armed: checked };
     if checked {
         // SAFETY (the comparator): positions has nd entries and x, y < nd.
-        crate::compsort::sort_until::<u32, V::A, _, V::P>(idx, &mut |x, y| unsafe { (*pos.add(*x as usize)).cmp(&*pos.add(*y as usize)) }, stop)?;
+        stop.merge_sort::<u32, V::A, _>(idx, &mut |x, y| unsafe { (*pos.add(*x as usize)).cmp(&*pos.add(*y as usize)) })?;
     } else {
         // SAFETY: positions has nd entries and x < nd.
         idx.sort_unstable_by_key(|&x| unsafe { *pos.add(x as usize) });
